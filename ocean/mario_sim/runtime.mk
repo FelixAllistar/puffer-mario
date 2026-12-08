@@ -35,7 +35,7 @@ $(RUNTIME_DIR)/logic_cpu.a: $(CPU_OBJECTS) $(RUNTIME_DIR)/cpu/logic_cpu.o
 $(RUNTIME_DIR)/verify_cpu: $(RUNTIME_SRC)/verify_runtime_cpu.cpp $(RUNTIME_SRC)/trace.h $(RUNTIME_DIR)/logic_cpu.a
 	clang++ $(CPU_OPT) -std=c++17 $(INCLUDES) $< $(RUNTIME_DIR)/logic_cpu.a -o $@
 $(RUNTIME_DIR)/build_bank: $(RUNTIME_SRC)/build_runtime_bank.cpp $(RUNTIME_SRC)/bank.h $(RUNTIME_SRC)/generator.h $(RUNTIME_SRC)/reference_sources.h $(RUNTIME_DIR)/logic_cpu.a build/retro/libquicknes.a
-	clang++ -O2 -std=c++17 $(INCLUDES) -Isrc -Iraylib-5.5_linux_amd64/include -Iocean/retro/nes_emu $< $(RUNTIME_DIR)/logic_cpu.a build/retro/libquicknes.a raylib-5.5_linux_amd64/lib/libraylib.a -lGL -lm -ldl -lpthread -lz -fopenmp -o $@
+	clang++ -O2 -std=c++17 $(INCLUDES) -Isrc -Iraylib-5.5_linux_amd64/include -Iocean/retro/nes_emu $< $(RUNTIME_DIR)/logic_cpu.a build/retro/libquicknes.a raylib-5.5_linux_amd64/lib/libraylib.a -Wl,--allow-shlib-undefined -lGL -lm -ldl -lpthread -lz -fopenmp -o $@
 build/retro/libquicknes.a:
 	$(MAKE) -C ocean/retro library
 

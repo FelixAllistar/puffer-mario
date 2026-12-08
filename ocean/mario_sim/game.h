@@ -118,7 +118,8 @@ SMB_HD float smb_game_after_frame(const SmbLogic* s,SmbEpisode* e,
         p->exited_levels|=1u<<p->stage;p->level_exits++;
     }
     bool clear=exited||(!c->reward_on_exit&&flag);
-    float reward=c->checkpoint_reward*smb_game_track_progress(s,p,c);
+    float cp=(c->warp_pay>0&&p->stage==13&&c->checkpoint_reward>0.005f)?0.005f:c->checkpoint_reward;
+    float reward=cp*smb_game_track_progress(s,p,c);
     if(clear&&p->stage>=0&&p->stage<32&&!(p->rewarded_levels&(1u<<p->stage))) {
         p->rewarded_levels|=1u<<p->stage;p->clears++;
         int elapsed=e->frames-p->level_start;

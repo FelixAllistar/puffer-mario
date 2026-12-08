@@ -60,6 +60,12 @@ command -v ccache >/dev/null && NVCC="ccache $NVCC"
 if [ "$DEBUG" = 1 ]; then NVCC_OPT=(-O0 -g); else NVCC_OPT=(-O2 --threads 0); fi
 ARCH=${NVCC_ARCH:-native}
 
+OMP_LIB="-lomp5"
+if ! ldconfig -p 2>/dev/null | grep -q "libomp5\.so"; then
+    OMP_SO=$(ldconfig -p 2>/dev/null | awk '/libomp\.so\.5/{print $NF; exit}')
+    if [ -n "$OMP_SO" ]; then OMP_LIB="$OMP_SO"; else OMP_LIB="-lgomp"; fi
+fi
+
 echo "Compiling $ENV_HEADER -> $OUT..."
 $NVCC "${NVCC_OPT[@]}" -arch="$ARCH" -std=c++17 \
     -I. -Isrc -Iocean/mario_sim -I$RAYLIB/include \
@@ -72,6 +78,6 @@ $NVCC "${NVCC_OPT[@]}" -arch="$ARCH" -std=c++17 \
     $RAYLIB/lib/libraylib.a build/mario_sim/runtime/logic_cpu.a \
     -L"$CUDA_HOME/lib64" $NCCL_LFLAG -L"$CUDA_HOME/lib64/stubs" -lcuda \
     -lcudart -lnccl -lnvidia-ml -lcublas -lcusolver -lcurand \
-    -lm -Xlinker=-lpthread -lomp5 -Wl,--allow-shlib-undefined -lGL \
+    -lm -Xlinker=-lpthread $OMP_LIB -Wl,--allow-shlib-undefined -lGL \
     -o "$OUT"
 echo "Built: ./$OUT"
