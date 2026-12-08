@@ -1,87 +1,139 @@
-# Super Mario Bros. RL (Recompiled 6502 Simulator + PufferLib 5.0)
+# Puffer Mario — Zero-Demo Reinforcement Learning for Super Mario Bros.
 
-Reinforcement learning on **Super Mario Bros. (NES)** — full 32-level Warpless, continuous 1-1 Any% (warp route), and New-Game Minus World — trained from scratch on a C++/CUDA recompilation of the game's own 6502 code, generated locally from your own ROM.
+**Train agents from scratch—with zero human demonstrations or TAS movies—to speedrun Super Mario Bros. across full 32-level Warpless, Any%, and New-Game Minus World glitches, verified frame-for-frame on a real NES emulator.**
 
-Every headline result is verified frame-by-frame on the **real game inside QuickNES** (`0` CPU/RAM mismatches).
+> [!NOTE]
+> **Built on [PufferLib](https://github.com/PufferAI/PufferLib) by Joseph Suarez and PufferAI.**  
+> This project is powered by the PufferLib 5.0 C/CUDA training engine (`src/`), vectorized environment stack, PPO, Protein hyperparameter sweeps, and GPU RND implementation. None of the throughput or sample efficiency here would exist without Joseph Suarez's architecture and leadership in PufferLib.
 
-## Verified Real-NES Results (Strict Zero-Leak Encoder)
+---
 
-All policies use `obs_strict = 1` (2-layer `256`-wide GRU policy over on-screen objects, velocities, and local tile grid — no hidden RAM/ROM leaks) and are evaluated on continuous New Game runs in the QuickNES emulator with fixed seeds and sampled actions:
+## Verified Real-NES Benchmarks (`sim2rom` / QuickNES)
 
-| Category | Whole-Game Win Rate | Deathless | Best Time (Real NES) | Median | NES Mismatches | Recipe |
-|---|---:|---:|---:|---:|---:|---|
-| **32-Level True Warpless** (`1-1 → 8-4`, 0 warps) | **118 / 128 (92.2%)** | 67 / 128 (52.3%) | **19m 54.7s** | — | 0 | [recipes/warpless_32.sh](recipes/warpless_32.sh) |
-| **Continuous `1-1` Any%** (`1-1 → 1-2 → 4-1 → 4-2 → 8-1 → 8-2 → 8-3 → 8-4`) | **127 / 128 (99.2%)** | 95 / 128 (74.2%) | **5m 34.6s** | 5m 39.9s | 0 | [recipes/any_percent.sh](recipes/any_percent.sh) |
-| **New-Game Minus World** (`1-1 → 1-2` wall-clip glitch) | **64 / 64 (100.0%)** | 63 / 64 (98.4%) | **1m 12.1s** | — | 0 | [recipes/minus_world.sh](recipes/minus_world.sh) |
+Every result below was evaluated by replaying the trained policy's raw controller inputs inside an unmodified QuickNES 6502 emulator (`sim2rom`) starting cleanly from **New Game (`1-1`)**, with **`obs_strict = 1`** (zero hidden RAM leaks) and **0 sim-to-NES mismatches**.
 
-## Method Overview
+| Category | Verified Result | Deathless Rate | Fastest Clear | Sim / NES Mismatches | Recipe |
+|---|---|---|---|---|---|
+| **32-Level Warpless** (`1-1` → `8-4`, 0 warps) | **118 / 128 (92.2%)** | 67 / 128 (52.3%) | **19m 54.7s** | 0 | [`recipes/warpless_32.sh`](recipes/warpless_32.sh) |
+| **Any% Speedrun** (`1-1` → `1-2` → `4-1` → `4-2` → `8-1..8-4`) | **127 / 128 (99.2%)** | 95 / 128 (74.2%) | **5m 34.6s** (med 5m 39.9s) | 0 | [`recipes/any_percent.sh`](recipes/any_percent.sh) |
+| **New-Game Minus World** (`1-1` → `1-2` wall-clip → World `-1`) | **64 / 64 (100.0%)** | 63 / 64 (98.4%) | **1m 12.1s** | 0 | [`recipes/minus_world.sh`](recipes/minus_world.sh) |
 
-- **Exact 6502 Recompiler:** `ocean/mario_sim/generate_runtime.py` translates the NES ROM's 6502 program into native C++ (`logic_cpu.a`) and optional CUDA. Every simulated frame matches QuickNES CPU-visible state bit-for-bit, verified by `sim2rom` / `sim2rom_d11`.
-- **Strict Semantic Policy:** Reads Mario, on-screen enemies, velocities, and the nearby tile window (`obs_strict = 1`, `obs_velocity = 1`, `obs_hide = 1`). Picks one of 64 NES button combinations every 4 frames (frame-skip 1 / 60 Hz also supported).
-- **Curriculum (PLR + Adaptive Quadtree Cells + Go-Explore Bursts + RND):**
-  - No hand-made start states. Training starts from generated level starts (`pool_generate = 1`) and maintains an archive of states from its own episodes.
-  - **Adaptive Quadtree Cells:** Per-level `(x, y)` cells split dynamically where quadrant outcomes diverge (`|z| >= 3`), plus optional stuck-pressure splitting (`pool_archive_stuck_attempts`) when a level fails >95%.
-  - **Line + Cell Priority (`pool_blocks = 4`, `pool_regret = 1`):** Picks harder levels by failure rate, splits budget between level starts and archive cells by `p(1 - p)`, and ranks cells by MaxMC regret + staleness.
-  - **Go-Explore Bursts (`pool_explore = 1`) + GPU RND (`train.icm = 2`):** Sticky random-action bursts from archive states paired with two-head Random Network Distillation (non-episodic intrinsic value head) discover hidden routes like the `4-2` beanstalk → `8-1` warp zone and the `1-2` Minus World wall-clip from scratch.
+---
 
-## Requirements
+## How It Works (The Full Technical Stack, Explained Simply)
 
-- Linux x86-64 and an NVIDIA GPU (trains at ~300K–380K decisions/sec on a modern desktop CPU + RTX 40/50-series GPU; builds and trains down to GTX 1060).
-- CUDA 12 or 13, `clang`/`clang++`, `libomp-dev`, NCCL (`libnccl-dev` or `pip install nvidia-nccl-cu12`), `zlib1g-dev`, `libgl1-mesa-dev`, `python3`, `curl` (`ccache` optional).
-- Three user-supplied inputs (never shipped in this repo; `setup.sh` verifies SHA-256):
+Standard PPO gets stuck in World `1-1` or falls apart on pipe transitions and castle mazes. Solving all three Mario categories from raw pixels/tiles without human demos comes down to five concrete mechanisms working together:
 
-| Path | What | SHA-256 |
-|---|---|---|
-| `inputs/smb1.nes` | Super Mario Bros. (Japan, USA) NES ROM | `0b3d9e1f01ed1668205bab34d6c82b0e281456e137352e4f36a9b2cfa3b66dea` |
-| `inputs/smbdis.asm` | SMBDIS.ASM (doppelganger's annotated disassembly) | `e5c17c42783f430029ab90aa37c73d51c2c320898e533b3ff196dad38c50ae42` |
-| `inputs/smb_warpless_aknell.fm2` | FCEUX movie of [TASVideos 3728M](https://tasvideos.org/3728M) | `99419de008da6fee1f944c3b14b1f2f6d011b2089aa8be6cc56a46768c66ffff` |
+### 1. Recompiled 6502 Engine & Zero-Leak Observation (`obs_strict = 1`)
+- **Static 6502 → C++/CUDA Recompiler (`ocean/mario_sim/`):** Instead of emulating NES video hardware (PPU) millions of times per second, `setup.sh` translates your own `smb1.nes` + `smbdis.asm` disassembly into native C++/CUDA step logic. Even on consumer GPUs, training runs at hundreds of thousands of NES frames per second while matching QuickNES bit-for-bit on gameplay physics.
+- **Zero-Leak Observations (`obs_strict = 1`):** NES RAM holds internal timers, collision bits, and hidden invisible blocks (such as the `4-2` beanstalk block or fake brick gaps). Under `obs_strict = 1` (`mario_sim.h`, `observation.h`), hidden timers and frame counters (`inputs 44–45`) are zeroed out, and visually identical special tiles (`0x44`, `0x5f`, `0x60` → `0x00`; `0x47` → `0x52`) are collapsed so the policy cannot cheat with internal emulator state. A recurrent **GRU** encoder tracks velocity, animation timing, and castle maze memory purely from sequential screen observations.
 
-The disassembly provides labels for the 6502 translator. The movie supplies only the castle-maze loop table (`4-4`, `7-4`, `8-4`); training never starts from TAS states.
+### 2. Three-Tier Prioritized Level Replay (PLR) & Regret
+Rather than replaying `1-1` forever after every single death, the trainer maintains an archive of reachable game states across all 32 levels (`pool_archive = 1`) and scores which frontier state to practice next using three signals:
+1. **Learnability `p(1 − p)`:** Highest when the agent succeeds ~50% of the time—near `0` for states that are already mastered (`p ≈ 1`) or currently impossible (`p ≈ 0`).
+2. **MaxMC Value Regret:** Compares the critic's predicted value against the best Monte Carlo return actually observed from that cell, highlighting spots where occasional lucky trajectories prove a better line exists.
+3. **Staleness:** Decays priority boosts slowly (`pool_staleness = 0.3`) so mastered earlier worlds keep getting refreshed and never suffer catastrophic forgetting.
+
+![PLR Curriculum and Flagpole Credit Assignment](docs/scene1_plr_t19.0.png)
+
+In addition, **`reward_on_exit = 1` + situational `exit_reward`** fixes naive flagpole credit assignment—making sure underground exits, warp pipes (`1-2`, `4-2`), and castle bridges (`8-4` maze) register proper transitions instead of letting safe early deaths or wrong pipes dominate value estimates. All 6 SMB1 sub-area transition pairs and the `8-4` castle loop coordinate are built directly into `mario_sim.h` (`smb_setup_teacher`), so **no external `.fm2` movie file is required**.
+
+### 3. Adaptive Quadtree Archive Cells & `ad_stuck` Splitting
+A fixed `256 px` wide bucket treats an empty bridge and a Hammer Bro ambush right before the flagpole as the same state. **Adaptive cells** fix this by automatically zooming in only where gameplay physics split outcomes:
+
+![Adaptive Quadtree Split on World 4-4 Castle Maze](docs/scene2_cells_t10.5.png)
+
+- **Variance-Driven Splits (`|z| ≥ 3.0`) & Merges (`|z| < 1`):** Whenever one quadrant of an `(area, x, y)` box has significantly different survival return (`|z| ≥ 3.0`) from its siblings, the cell subdivides recursively up to `pool_archive_max_level` (`level 3` = `32 × 32 px` for Warpless; `level 5` = `8 × 8 px` for pixel-precise Any% and Minus World wall-clips). Cells merge back once returns uniformize.
+- **`ad_stuck` Escapes:** When an archive cell repeatedly fails (`pool_archive_stuck_attempts = 200`, or `60–150` for glitches), it forcibly splits/focuses so the agent can isolate the exact sub-tile pixel (or right castle pipe in `4-4` / `7-4` / `8-4`) needed to survive.
+
+![32-Level Warpless Ablation Matrix](docs/chart_warpless_matrix.png)
+
+### 4. Go-Explore Bursts + GPU RND + Glitch Discovery
+Even with adaptive cells, some progression hinges on non-obvious exploration—like jumping to hit an invisible beanstalk block in `4-2` or crouch-jumping backward into a ceiling pipe for Minus World:
+- **GPU Random Network Distillation (`train.icm = 2` in `src/icm.cu`):** Gives normalized intrinsic reward (`icm_scale = 0.25–0.3`, running decay `icm_keep = 0.0078125`) whenever the policy visits novel RAM/entity configurations.
+- **Go-Explore Sticky Bursts (`pool_explore = 1`):** Injects structured multi-frame exploration bursts (`pool_explore_hold = 10` for crouch-clips) from high-frontier cells before switching back to the learned policy.
+- **Glitch Reward Filter (`glitch_pay = 20.0` in `game.h`):** Rewards genuine World `-1` (`1-2` wall-clip) entries while rejecting false warp-zone shortcuts (`wrong_mw_exit`).
+
+![World 4-2 Exploration Breakthrough: RND vs Go-Explore Bursts](docs/chart_rnd_vs_burst.png)
+
+### 5. Two-Stage Speedrun Polish (`pool_continue`)
+Once Stage 1 learns full-route survival and glitch mechanics across all target levels, **Stage 2**:
+1. Turns off exploration noise (`train.icm = 0`, `pool_explore = 0` for Warpless and Any%).
+2. Enables **cross-level continuations** (`pool_continue = 1`, `pool_continue_share = 0.75`) so the GRU sees seamless transitions between worlds (`1-1 → 1-2 → ... → 8-4`).
+3. Adds frame-time pressure (`time_bonus` / `time_target_frames`) and lowers learning rate (`0.00025`) to compress trajectories into true speedruns.
+
+---
 
 ## Quick Start
 
+### 1. Supply Your Own Game Inputs
+Because this repository contains **no copyrighted Nintendo binaries or disassemblies**, place your own copies of these two files under `inputs/` (verified by SHA-256 in `setup.sh`):
+
+| Path | Description | Expected SHA-256 |
+|---|---|---|
+| `inputs/smb1.nes` | Super Mario Bros. (Japan, USA) NES ROM | `0b3d9e1f01ed1668205bab34d6c82b0e281456e137352e4f36a9b2cfa3b66dea` |
+| `inputs/smbdis.asm` | doppelganger's annotated SMB disassembly (`SMBDIS.ASM`) | `e5c17c42783f430029ab90aa37c73d51c2c320898e533b3ff196dad38c50ae42` |
+
+*(No `.fm2` TAS movie or external practice bank is needed.)*
+
+### 2. Build Everything
 ```sh
-./setup.sh                    # generate recompiled sim, build banks, evaluator, and ./puffer
-./recipes/warpless_32.sh      # 32-level Warpless from scratch
-./recipes/any_percent.sh      # Continuous 1-1 Any% from scratch + Stage 2 speedrun polish
-./recipes/minus_world.sh      # New-Game Minus World (1-1 -> 1-2 wall-clip)
+./setup.sh
+```
+This checks SHA-256 hashes, downloads `raylib-5.5_linux_amd64` if needed, builds QuickNES (`ocean/retro`), translates your ROM into C++/CUDA (`ocean/mario_sim`), builds the level-start bank and `sim2rom`, and compiles `./puffer` via [`build.sh`](build.sh).
+
+### 3. Train a Speedrunner
+Run any of the three verified two-stage recipes:
+```sh
+./recipes/warpless_32.sh      # 32-level True Warpless (Stage 1 + Stage 2 speed polish)
+./recipes/any_percent.sh      # Continuous 1-1 Any% (1B explore + 350M speed polish)
+./recipes/minus_world.sh      # New-Game Minus World (1-1 -> 1-2 wall-clip -> World -1)
 ```
 
-Or run the trainer directly with any INI override:
-
+Or launch `./puffer train` directly with any INI override from [`config/mario_sim.ini`](config/mario_sim.ini):
 ```sh
 OMP_NUM_THREADS=20 ./puffer train --vec.num_threads=20 --game.obs_strict=1
 ```
+`vec.num_threads` must equal `OMP_NUM_THREADS` and be a multiple of `vec.num_buffers` (`4`). Checkpoints are written to `checkpoints/mario_sim/<run_id>/` and effective configs to `logs/mario_sim/`.
 
-`vec.num_threads` must equal `OMP_NUM_THREADS` and be a multiple of `vec.num_buffers` (`4`). Checkpoints write to `checkpoints/mario_sim/<run_id>/` and logs to `logs/mario_sim/`.
+---
 
 ## Real-NES Evaluation & Video Capture
 
-Score any checkpoint on 1,024 fixed level attempts (32 levels × 32 attempts) in QuickNES:
-
+Score any checkpoint across all 32 levels (1,024 fixed episodes = 32 × 32) or pure New-Game (`1-1`) runs inside QuickNES:
 ```sh
+# 1,024-episode full-game sweep eval
 python3 ocean/mario_sim/sweep_worker.py --eval logs/mario_sim/<run_id>.ini checkpoints/mario_sim/<run_id>/<ckpt>.bin eval_out/
+
+# Direct QuickNES evaluation (e.g., 64 deterministic/stochastic New-Game runs)
+build/mario_sim/fpg/sim2rom checkpoints/mario_sim/<run_id>/<ckpt>.bin config/mario_sim.ini eval_out/run.json 64 137 0 new-game
 ```
 
-Build the real-NES video renderer (`ocean/mario_sim/sim2rom_video.cpp`) or ghost-overlay compositor (`video/`):
-
+Capture multi-attempt ghost overlay videos directly from QuickNES:
 ```sh
 make -f video/Makefile
 build/video/ghost_capture CHECKPOINT.bin config/mario_sim.ini 1-1 32 captures/1-1
 python3 video/ghosts.py captures/1-1 ghosts_1-1.mp4     # requires numpy, Pillow, ffmpeg
 ```
 
+---
+
 ## Repository Layout
 
 | Path | Description |
 |---|---|
-| `ocean/mario_sim/` | Environment (`mario_sim.h`, `game.h`, `observation.h`), 6502 translator, start generator, real-NES evaluators (`sim2rom*.cpp`) |
-| `ocean/retro/` | QuickNES emulator core (LGPL-2.1) and ROM/NES helpers |
-| `src/` | PufferLib 5.0 C/CUDA trainer (PPO, Protein sweeps, GPU RND/ICM in `src/icm.cu`) |
-| `config/` | `default.ini` and `mario_sim.ini` with full inline parameter documentation |
-| `recipes/` | Ready-to-run training scripts for Warpless, Any%, and Minus World |
-| `video/` | Multi-attempt ghost overlay capture & compositing tools |
+| [`ocean/mario_sim/`](ocean/mario_sim/) | Environment (`mario_sim.h`, `game.h`, `observation.h`), 6502 static translator, archive/PLR teacher, real-NES evaluators (`sim2rom*.cpp`) |
+| [`ocean/retro/`](ocean/retro/) | QuickNES emulator core (LGPL-2.1) and NES validation helpers |
+| [`src/`](src/) | **PufferLib 5.0** C/CUDA trainer (PPO, Protein sweeps, GPU RND/ICM in [`src/icm.cu`](src/icm.cu)) |
+| [`config/`](config/) | [`default.ini`](config/default.ini) and [`mario_sim.ini`](config/mario_sim.ini) with full parameter documentation |
+| [`recipes/`](recipes/) | Verified training pipelines (`warpless_32.sh`, `any_percent.sh`, `minus_world.sh`) |
+| [`docs/`](docs/) | Visual charts and architecture diagrams used in documentation |
+| [`video/`](video/) | Multi-attempt NES ghost overlay capture and MP4 compositor |
 
-## License and Legal
+---
 
-MIT (`LICENSE`), except `ocean/retro/nes_emu/` (QuickNES, LGPL-2.1 — see `THIRD_PARTY.md`). No Nintendo code, ROMs, disassemblies, or ROM-derived binaries ship in this repository; all generated files stay inside git-ignored `build/`.
+## Credits & Legal
+
+- **PufferLib ([github.com/PufferAI/PufferLib](https://github.com/PufferAI/PufferLib)):** Created and led by **Joseph Suarez** and **PufferAI** (`LICENSE.PufferLib`). This codebase builds directly on PufferLib 5.0's C/CUDA engine.
+- **Third-Party Components:** See [`THIRD_PARTY.md`](THIRD_PARTY.md) for QuickNES (LGPL-2.1), raylib (zlib), and `smbdis.asm` disassembly attribution.
+- **License:** MIT ([`LICENSE`](LICENSE)), except QuickNES (`ocean/retro/nes_emu/`, LGPL-2.1). **No Nintendo ROMs, disassemblies, TAS movies, or ROM-derived binaries ship in this repository**; all generated outputs stay inside git-ignored `build/`.

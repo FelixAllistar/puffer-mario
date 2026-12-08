@@ -662,7 +662,7 @@ static void smb_route_pairs(const std::vector<SmbBankEntry>& entries,std::vector
         if(!seen){from->push_back(a);to->push_back(b);}
     }
 }
-static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank& practice) {
+static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank* practice) {
     auto& t=h.teacher;
     t.group_width=fpt_integer(d,"practice_group_width",256,32,2048);
     t.success_distance=fpt_integer(d,"practice_success_distance",512,1,65536);
@@ -708,8 +708,7 @@ static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank& practice) {
     // Pool mode: section = max(0, signed x) / group_width for every entry (dense ones included).
     auto entry_section=[&](const uint8_t* m){return (t.pool?std::max(0,smb_game_x(m)):fpt_x(m,0))/t.group_width;};
     std::map<uint64_t,std::vector<const SmbBankEntry*>> by_key;std::vector<const SmbBankEntry*> dense_entries;
-    for(const auto& e:practice.entries) {
-        if(t.archive)break;   // archive: no practice-bank starts (the bank still gives the route pairs and loop table)
+    if(practice&&!t.archive)for(const auto& e:practice->entries) {
         if((e.flags&SMB_BANK_DENSE)&&!t.pool){if(t.dense_share>0)dense_entries.push_back(&e);continue;}
         const auto* m=e.scene.initial.ram;
         uint32_t stage=m[0x75f]*4u+m[0x75c],data=m[0xe7]+256u*m[0xe8];
@@ -782,14 +781,21 @@ static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank& practice) {
         t.mc_sum.assign(cap,0);t.mc_n.assign(cap,0);t.mc_prev_sum.assign(cap,0);t.mc_prev_n.assign(cap,0);t.mc_max.assign(cap,0);
         t.pool_score.assign(n,0.0);t.pool_seen.assign(n,0);t.learn_n.assign(n,0.0);t.learn_w.assign(n,0.0);t.mix_score.assign(n,0.0);t.mix_seen.assign(n,0);
     }
-    smb_route_pairs(practice.entries,&t.pair_from,&t.pair_to);
-    if(t.pair_from.size()>256)throw std::runtime_error("practice route table needs at most 256 area pairs");
-    t.loop_key.clear();t.loop_x.clear();
-    for(const auto& e:practice.entries)if((e.flags&SMB_BANK_ROUTE)&&(e.flags&SMB_BANK_ROUTE_LOOP)) {
-        const auto* m=e.scene.initial.ram;
-        t.loop_key.push_back(((m[0x75f]*4u+m[0x75c])<<16)|(m[0xe7]+256u*m[0xe8]));t.loop_x.push_back(fpt_x(m,0));
+    if(practice) {
+        smb_route_pairs(practice->entries,&t.pair_from,&t.pair_to);
+        if(t.pair_from.size()>256)throw std::runtime_error("practice route table needs at most 256 area pairs");
+        t.loop_key.clear();t.loop_x.clear();
+        for(const auto& e:practice->entries)if((e.flags&SMB_BANK_ROUTE)&&(e.flags&SMB_BANK_ROUTE_LOOP)) {
+            const auto* m=e.scene.initial.ram;
+            t.loop_key.push_back(((m[0x75f]*4u+m[0x75c])<<16)|(m[0xe7]+256u*m[0xe8]));t.loop_x.push_back(fpt_x(m,0));
+        }
+        if(t.loop_key.size()>16)throw std::runtime_error("practice route table needs at most 16 on-route loop-backs");
+    } else {
+        // Built-in SMB1 sub-area transition pairs (1-2, 2-2, 4-2, 7-2, 8-4) and 8-4 maze loop-back x.
+        t.pair_from={(1u<<16)|0xac37u,(5u<<16)|0xae47u,(13u<<16)|0xacdau,(25u<<16)|0xae47u,(31u<<16)|0xa3fcu,(31u<<16)|0xaec2u};
+        t.pair_to={(1u<<16)|0xa690u,(5u<<16)|0xa690u,(13u<<16)|0xa690u,(25u<<16)|0xa690u,(31u<<16)|0xaec2u,(31u<<16)|0xa3fcu};
+        t.loop_key={(31u<<16)|0xa3fcu};t.loop_x={1217};
     }
-    if(t.loop_key.size()>16)throw std::runtime_error("practice route table needs at most 16 on-route loop-backs");
     // Regular chain over the regular groups only (dense groups are on their own chain, dense_next).
     {
         std::vector<TeacherGroup> regular(t.groups.begin(),t.groups.begin()+t.regular);
@@ -1066,46 +1072,60 @@ static void fpt_setup(Dict* options) {
         if(!fpt_evaluating&&(fpt_number(d,"practice_loop_terminal",0,-1e9f,1e9f)!=0||fpt_number(d,"practice_loop_penalty",0,-1e9f,1e9f)!=0))
             throw std::runtime_error("game.practice_loop_terminal and game.practice_loop_penalty were removed: a loop-back or wrong exit no longer ends a practice episode (delete the setting or set it to 0)");
         if(h.practice.fraction>0) {
-            SmbBank practice(fpt_path(d,"practice_bank","build/mario_sim/practice/bank.bin"));
-            if(practice.header.worlds!=1||memcmp(practice.worlds.data(),h.bank->worlds.data(),SMB_PRG))
-                throw std::runtime_error("practice bank must contain the original ROM world");
-            h.practice_bank_hash=practice.header.payload_hash;
-            for(const auto& e:practice.entries) {
-                const auto* m=e.scene.initial.ram;
-                if(!(e.flags&SMB_BANK_PRACTICE)||(e.flags&SMB_BANK_CONSTRUCTED)||e.scene.mask
-                    ||e.stage!=m[0x75f]*4u+m[0x75c]||m[0xe]!=8
-                    ||((e.flags>>SMB_PRACTICE_BAND_SHIFT)&255)>=SMB_PRACTICE_BANDS)
-                    throw std::runtime_error("invalid natural encounter reset");
-            }
-            // Dense entries (SMB_BANK_DENSE) are used only by the teacher with practice_dense_share > 0.
-            size_t copied=0,dense_entries=0;bool teacher=fpt_integer(d,"practice_teacher",0,0,1);
-            for(const auto& e:practice.entries)dense_entries+=(e.flags&SMB_BANK_DENSE)!=0;
-            size_t expected=practice.entries.size()-dense_entries;
-            if(teacher) {
-                for(int stage=0;stage<32;stage++) {
-                    for(const auto& e:practice.entries)if((int)e.stage==stage){h.practice.stages[h.practice.stage_count++]=stage;break;}
+            std::string ppath=fpt_path(d,"practice_bank","none");
+            bool teacher=fpt_integer(d,"practice_teacher",0,0,1);
+            if(ppath.empty()||ppath=="none") {
+                if(!teacher||!h.teacher.archive)
+                    throw std::runtime_error("game.practice_bank = none requires practice_teacher = 1 and pool_archive = 1");
+                h.practice_bank_hash=0;
+                for(int stage=0;stage<32;stage++)h.practice.stages[h.practice.stage_count++]=stage;
+                size_t first=h.runtime_bank.size();smb_setup_teacher(h,d,nullptr);
+                size_t copied=h.runtime_bank.size()-first;
+                if(copied!=32||h.practice.stage_count!=32)throw std::runtime_error("incomplete archive roots");
+                fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d roots=%zu max_frames=%d (archive, built-in route table)\n",
+                    h.practice.fraction,h.practice.stage_count,copied,h.practice.max_frames);
+            } else {
+                SmbBank practice(ppath.c_str());
+                if(practice.header.worlds!=1||memcmp(practice.worlds.data(),h.bank->worlds.data(),SMB_PRG))
+                    throw std::runtime_error("practice bank must contain the original ROM world");
+                h.practice_bank_hash=practice.header.payload_hash;
+                for(const auto& e:practice.entries) {
+                    const auto* m=e.scene.initial.ram;
+                    if(!(e.flags&SMB_BANK_PRACTICE)||(e.flags&SMB_BANK_CONSTRUCTED)||e.scene.mask
+                        ||e.stage!=m[0x75f]*4u+m[0x75c]||m[0xe]!=8
+                        ||((e.flags>>SMB_PRACTICE_BAND_SHIFT)&255)>=SMB_PRACTICE_BANDS)
+                        throw std::runtime_error("invalid natural encounter reset");
                 }
-                size_t first=h.runtime_bank.size();smb_setup_teacher(h,d,practice);copied=h.runtime_bank.size()-first;
-                if(h.teacher.archive)expected=32;   // archive: one root per stage only
-                else if(h.teacher.pool)expected+=dense_entries+32;   // pool: every entry plus one root per stage
-                else if(h.teacher.dense_share>0)expected+=dense_entries;
-            } else for(int stage=0;stage<32;stage++) {
-                bool present=false;
-                for(const auto& e:practice.entries)if((int)e.stage==stage&&!(e.flags&SMB_BANK_DENSE))present=true;
-                if(!present)continue;
-                h.practice.stages[h.practice.stage_count++]=stage;
-                for(int band=0;band<SMB_PRACTICE_BANDS;band++) {
-                    h.practice.offsets[stage][band]=(uint32_t)h.runtime_bank.size();
-                    for(const auto& e:practice.entries)if((int)e.stage==stage&&!(e.flags&SMB_BANK_DENSE)
-                        &&(int)((e.flags>>SMB_PRACTICE_BAND_SHIFT)&255)==band){h.runtime_bank.push_back(e);copied++;}
-                    if(h.runtime_bank.size()==h.practice.offsets[stage][band])
-                        throw std::runtime_error("practice stage has an empty approach band");
+                // Dense entries (SMB_BANK_DENSE) are used only by the teacher with practice_dense_share > 0.
+                size_t copied=0,dense_entries=0;
+                for(const auto& e:practice.entries)dense_entries+=(e.flags&SMB_BANK_DENSE)!=0;
+                size_t expected=practice.entries.size()-dense_entries;
+                if(teacher) {
+                    for(int stage=0;stage<32;stage++) {
+                        for(const auto& e:practice.entries)if((int)e.stage==stage){h.practice.stages[h.practice.stage_count++]=stage;break;}
+                    }
+                    size_t first=h.runtime_bank.size();smb_setup_teacher(h,d,&practice);copied=h.runtime_bank.size()-first;
+                    if(h.teacher.archive)expected=32;   // archive: one root per stage only
+                    else if(h.teacher.pool)expected+=dense_entries+32;   // pool: every entry plus one root per stage
+                    else if(h.teacher.dense_share>0)expected+=dense_entries;
+                } else for(int stage=0;stage<32;stage++) {
+                    bool present=false;
+                    for(const auto& e:practice.entries)if((int)e.stage==stage&&!(e.flags&SMB_BANK_DENSE))present=true;
+                    if(!present)continue;
+                    h.practice.stages[h.practice.stage_count++]=stage;
+                    for(int band=0;band<SMB_PRACTICE_BANDS;band++) {
+                        h.practice.offsets[stage][band]=(uint32_t)h.runtime_bank.size();
+                        for(const auto& e:practice.entries)if((int)e.stage==stage&&!(e.flags&SMB_BANK_DENSE)
+                            &&(int)((e.flags>>SMB_PRACTICE_BAND_SHIFT)&255)==band){h.runtime_bank.push_back(e);copied++;}
+                        if(h.runtime_bank.size()==h.practice.offsets[stage][band])
+                            throw std::runtime_error("practice stage has an empty approach band");
+                    }
+                    h.practice.offsets[stage][SMB_PRACTICE_BANDS]=(uint32_t)h.runtime_bank.size();
                 }
-                h.practice.offsets[stage][SMB_PRACTICE_BANDS]=(uint32_t)h.runtime_bank.size();
+                if(copied!=expected||!h.practice.stage_count)throw std::runtime_error("empty or incomplete practice bank");
+                fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d states=%zu max_frames=%d\n",
+                    h.practice.fraction,h.practice.stage_count,copied,h.practice.max_frames);
             }
-            if(copied!=expected||!h.practice.stage_count)throw std::runtime_error("empty or incomplete practice bank");
-            fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d states=%zu max_frames=%d\n",
-                h.practice.fraction,h.practice.stage_count,copied,h.practice.max_frames);
         }
     } else h.runtime_bank=h.bank->entries;
     if(h.table.empty())h.table.resize(h.runtime_bank.size());
