@@ -9,16 +9,17 @@ THREADS=$(( (THREADS / 4) * 4 ))
 [ "$THREADS" -gt 24 ] && THREADS=24
 [ "$THREADS" -lt 4 ] && THREADS=4
 SEED=${SEED:-1073}
+STEPS1=${STEPS1:-1500000000}
 RUN1=${RUN1:-mw_s1_discover_s${SEED}}
 RUN2=${RUN2:-mw_s2_newgame_s${SEED}}
 
-echo "== Stage 1: 1.0B discover 1-2 crouch-jump wall-clip (Big/Fire spawns enabled, RND + Go-Explore bursts) =="
+echo "== Stage 1: ${STEPS1} steps discover 1-2 crouch-jump wall-clip (Big/Fire spawns enabled, RND + Go-Explore bursts) =="
 OMP_NUM_THREADS="$THREADS" ./puffer train \
     --base.run_id="$RUN1" \
     --base.seed="$SEED" \
     --env.seed="$SEED" \
     --vec.num_threads="$THREADS" \
-    --train.total_timesteps=1000000000 \
+    --train.total_timesteps="$STEPS1" \
     --base.checkpoint_interval=200 \
     --game.obs_strict=1 \
     --game.pool_stage=-1 \
