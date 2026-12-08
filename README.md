@@ -50,7 +50,7 @@ A fixed `256 px` wide bucket treats an empty bridge and a Hammer Bro ambush righ
 
 ### 4. Go-Explore Bursts + GPU RND + Glitch Discovery
 Even with adaptive cells, some progression hinges on non-obvious exploration—like jumping to hit an invisible beanstalk block in `4-2` or crouch-jumping backward into a ceiling pipe for Minus World:
-- **GPU Random Network Distillation (`train.icm = 2` in `src/icm.cu`):** Gives normalized intrinsic reward (`icm_scale = 0.25–0.3`, running decay `icm_keep = 0.0078125`) whenever the policy visits novel RAM/entity configurations.
+- **GPU Random Network Distillation (`train.icm = 2` in `src/icm.cu`):** Gives normalized intrinsic reward (`icm_normalize = 1`, `icm_scale = 0.25–0.3`, predictor update fraction `icm_keep = 0.0078125`) whenever the policy visits novel RAM/entity configurations.
 - **Go-Explore Sticky Bursts (`pool_explore = 1`):** Injects structured multi-frame exploration bursts (`pool_explore_hold = 10` for crouch-clips) from high-frontier cells before switching back to the learned policy.
 - **Glitch Reward Filter (`glitch_pay = 20.0` in `game.h`):** Rewards genuine World `-1` (`1-2` wall-clip) entries while rejecting false warp-zone shortcuts (`wrong_mw_exit`).
 
@@ -102,11 +102,14 @@ OMP_NUM_THREADS=20 ./puffer train --vec.num_threads=20 --game.obs_strict=1
 
 Score any checkpoint across all 32 levels (1,024 fixed episodes = 32 × 32) or pure New-Game (`1-1`) runs inside QuickNES:
 ```sh
+# Export the zero-leak observation mode used during training (`obs_hide`, `obs_velocity`, `obs_strict`):
+export SIM2ROM_OBS_HIDE=1 SIM2ROM_OBS_VELOCITY=1 SIM2ROM_OBS_STRICT=1
+
 # 1,024-episode full-game sweep eval
 python3 ocean/mario_sim/sweep_worker.py --eval logs/mario_sim/<run_id>.ini checkpoints/mario_sim/<run_id>/<ckpt>.bin eval_out/
 
-# Direct QuickNES evaluation (e.g., 64 deterministic/stochastic New-Game runs)
-build/mario_sim/fpg/sim2rom checkpoints/mario_sim/<run_id>/<ckpt>.bin config/mario_sim.ini eval_out/run.json 64 137 0 new-game
+# Direct QuickNES evaluation into output directory `eval_out/new_game/` (64 full-game runs)
+build/mario_sim/fpg/sim2rom checkpoints/mario_sim/<run_id>/<ckpt>.bin logs/mario_sim/<run_id>.ini eval_out/new_game 64 137 0 new-game 0 game
 ```
 
 Capture multi-attempt ghost overlay videos directly from QuickNES:
