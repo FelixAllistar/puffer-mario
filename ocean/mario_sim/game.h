@@ -111,7 +111,8 @@ SMB_HD float smb_game_after_frame(const SmbLogic* s,SmbEpisode* e,
     // A jump to a world that does not exist (a wrong warp such as 1-2's minus world: stage >= 32) is not a clear:
     // no exit, no reward, and the episode ends as lost on this frame.
     bool glitch=stage>p->stage&&stage>=32;
-    bool wrong_any_exit=(c->warp_pay>0&&stage>p->stage&&!glitch&&!victory&&((p->stage==1&&stage!=12)||(p->stage==13&&stage!=28)));
+    bool wrong_mw_exit=(c->glitch_pay>0&&p->stage==1&&stage>p->stage&&!glitch&&!victory);
+    bool wrong_any_exit=wrong_mw_exit||(c->warp_pay>0&&stage>p->stage&&!glitch&&!victory&&((p->stage==1&&stage!=12)||(p->stage==13&&stage!=28)));
     bool exited=victory||(stage>p->stage&&!glitch&&!wrong_any_exit);
     if(flag)p->flag_contacts++;
     if(exited&&p->stage>=0&&p->stage<32&&!(p->exited_levels&(1u<<p->stage))) {
