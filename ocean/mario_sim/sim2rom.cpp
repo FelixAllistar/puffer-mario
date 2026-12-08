@@ -48,8 +48,12 @@ int main(int argc,char** argv) {
         fpt_rom_require(first_episode>=0&&first_episode<=100000-episodes,"invalid first episode");
         Ini ini={};puf_ini_load_file(&ini,argv[2]);int hidden=(int)puf_ini_get(&ini,"policy","hidden_size"),layers=(int)puf_ini_get(&ini,"policy","num_layers");
         const char* reward_section="env";for(int i=0;i<ini.num_sections;i++)if(!strcmp(ini.sections[i].name,"fpg"))reward_section="fpg";
-        if(game)reward_section="game";
-        int horizon=(int)puf_ini_get(&ini,reward_section,"max_frames");fpt_rom_require(horizon>0&&horizon<=1000000,"invalid episode limit");
+        if(game||clear)for(int i=0;i<ini.num_sections;i++)if(!strcmp(ini.sections[i].name,"game"))reward_section="game";
+        Dict* gsec=!strcmp(reward_section,"game")?puf_ini_section(&ini,"game",0):nullptr;
+        int horizon=(clear&&gsec&&dict_find(gsec,"practice_max_frames"))
+            ?(int)puf_ini_get(&ini,"game","practice_max_frames")
+            :(int)puf_ini_get(&ini,reward_section,"max_frames");
+        fpt_rom_require(horizon>0&&horizon<=1000000,"invalid episode limit");
         void* native_policy=fpt_policy_load(argv[1],hidden,layers);void* rom_policy=fpt_policy_load(argv[1],hidden,layers);
         fpt_rom_require(native_policy&&rom_policy,"checkpoint is incompatible with semantic FPG observations and 64 actions; old RAM policies require the archived binary");
         std::unique_ptr<SmbBank> bank;

@@ -41,7 +41,14 @@ def config_for(settings, level=False):
         if not config.has_section(section):
             config.add_section(section)
         config[section][key] = value
-    config['fpg']['max_frames'] = '6000' if level else '1800'
+    if level:
+        if not config.has_section('game'):
+            config.add_section('game')
+        config['game']['practice_max_frames'] = '6000'
+    else:
+        if not config.has_section('fpg'):
+            config.add_section('fpg')
+        config['fpg']['max_frames'] = '1800'
     text = io.StringIO()
     config.write(text)
     return text.getvalue()
