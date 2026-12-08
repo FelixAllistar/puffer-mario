@@ -82,19 +82,30 @@ Because this repository contains **no copyrighted Nintendo binaries or disassemb
 ```
 This checks SHA-256 hashes, downloads `raylib-5.5_linux_amd64` if needed, builds QuickNES (`ocean/retro`), translates your ROM into C++/CUDA (`ocean/mario_sim`), builds the level-start bank and `sim2rom`, and compiles `./puffer` via [`build.sh`](build.sh).
 
-### 3. Train a Speedrunner
-Run any of the three verified two-stage recipes:
+### 3. Train a Speedrunner (Saved Preset Configs or Two-Stage Scripts)
+
+All three verified presets are saved as standalone, human-editable `.ini` files alongside the live default [`config/mario_sim.ini`](config/mario_sim.ini). See **[`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md)** for what every knob controls, how to turn features on/off, GPU scaling, and which flags are legacy/unused.
+
+| Category | Saved `.ini` Preset | Two-Stage Script | Direct Stage 1 Command |
+|---|---|---|---|
+| **32-Level Warpless** | [`config/warpless_32.ini`](config/warpless_32.ini) | [`recipes/warpless_32.sh`](recipes/warpless_32.sh) | `OMP_NUM_THREADS=28 ./puffer train --config config/warpless_32.ini` |
+| **Any% Speedrun** | [`config/any_percent.ini`](config/any_percent.ini) | [`recipes/any_percent.sh`](recipes/any_percent.sh) | `OMP_NUM_THREADS=24 ./puffer train --config config/any_percent.ini` |
+| **Minus World** | [`config/minus_world.ini`](config/minus_world.ini) | [`recipes/minus_world.sh`](recipes/minus_world.sh) | `OMP_NUM_THREADS=24 ./puffer train --config config/minus_world.ini` |
+| **Live Default Config** | [`config/mario_sim.ini`](config/mario_sim.ini) | — | `OMP_NUM_THREADS=28 ./puffer train` |
+
+Run both stages automatically (auto-detecting CPU threads):
 ```sh
 ./recipes/warpless_32.sh      # 32-level True Warpless (Stage 1 + Stage 2 speed polish)
 ./recipes/any_percent.sh      # Continuous 1-1 Any% (1B explore + 350M speed polish)
 ./recipes/minus_world.sh      # New-Game Minus World (1-1 -> 1-2 wall-clip -> World -1)
 ```
 
-Or launch `./puffer train` directly with any INI override from [`config/mario_sim.ini`](config/mario_sim.ini):
+Or launch `./puffer train --config ...` directly with any override (e.g. scaled down for a 3–8 GB GPU):
 ```sh
-OMP_NUM_THREADS=20 ./puffer train --vec.num_threads=20 --game.obs_strict=1
+OMP_NUM_THREADS=8 ./puffer train --config config/warpless_32.ini \
+    --vec.num_threads=8 --vec.total_agents=1024 --train.minibatch_size=2048
 ```
-`vec.num_threads` must equal `OMP_NUM_THREADS` and be a multiple of `vec.num_buffers` (`4`). Checkpoints are written to `checkpoints/mario_sim/<run_id>/` and effective configs to `logs/mario_sim/`.
+`vec.num_threads` must equal `OMP_NUM_THREADS` and be a multiple of `vec.num_buffers` (`4`). Checkpoints write to `checkpoints/mario_sim/<run_id>/` and effective merged configs to `logs/mario_sim/`.
 
 ---
 
@@ -128,7 +139,8 @@ python3 video/ghosts.py captures/1-1 ghosts_1-1.mp4     # requires numpy, Pillow
 | [`ocean/mario_sim/`](ocean/mario_sim/) | Environment (`mario_sim.h`, `game.h`, `observation.h`), 6502 static translator, archive/PLR teacher, real-NES evaluators (`sim2rom*.cpp`) |
 | [`ocean/retro/`](ocean/retro/) | QuickNES emulator core (LGPL-2.1) and NES validation helpers |
 | [`src/`](src/) | **PufferLib 5.0** C/CUDA trainer (PPO, Protein sweeps, GPU RND/ICM in [`src/icm.cu`](src/icm.cu)) |
-| [`config/`](config/) | [`default.ini`](config/default.ini) and [`mario_sim.ini`](config/mario_sim.ini) with full parameter documentation |
+| [`config/`](config/) | Live [`mario_sim.ini`](config/mario_sim.ini), [`default.ini`](config/default.ini), plus saved [`warpless_32.ini`](config/warpless_32.ini), [`any_percent.ini`](config/any_percent.ini), and [`minus_world.ini`](config/minus_world.ini) |
+| [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) | Master guide to active knobs, category diffs, GPU scaling, and legacy/deprecated flags |
 | [`recipes/`](recipes/) | Verified training pipelines (`warpless_32.sh`, `any_percent.sh`, `minus_world.sh`) |
 | [`docs/`](docs/) | Visual charts and architecture diagrams used in documentation |
 | [`video/`](video/) | Multi-attempt NES ghost overlay capture and MP4 compositor |

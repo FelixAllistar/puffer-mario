@@ -503,9 +503,24 @@ static void puf_ini_load_file(Ini* ini, const char* path) {
 
 static inline void puf_ini_load_env(Ini* ini, const char* env_name,
         int argc, char** argv) {
+    const char* config_path = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strncmp(argv[i], "--config=", 9) == 0) {
+            config_path = argv[i] + 9;
+        } else if (strcmp(argv[i], "--config") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "argv:%d: --config requires a path\n", i);
+                exit(1);
+            }
+            config_path = argv[++i];
+        }
+    }
+
     puf_ini_load_file(ini, "config/default.ini");
 
-    if (strcmp(env_name, "default") != 0) {
+    if (config_path) {
+        puf_ini_load_file(ini, config_path);
+    } else if (strcmp(env_name, "default") != 0) {
         char path[1024];
         snprintf(path, sizeof(path), "config/%s.ini", env_name);
         puf_ini_load_file(ini, path);
@@ -524,6 +539,13 @@ static inline void puf_ini_load_env(Ini* ini, const char* env_name,
     }
 #endif
     for (int i = 0; i < argc; i++) {
+        if (strncmp(argv[i], "--config=", 9) == 0) {
+            continue;
+        }
+        if (strcmp(argv[i], "--config") == 0) {
+            i++;
+            continue;
+        }
         puf_ini_apply_arg(ini, "base", argv[i], i);
     }
 }

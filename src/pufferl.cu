@@ -4770,7 +4770,7 @@ int main(int argc, char** argv) {
     setbuf(stderr, NULL);
     if (argc < 2) {
         fprintf(stderr,
-            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--headless|--render] [--section.key=value ...]\n",
+            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--config FILE.ini] [--headless|--render] [--section.key=value ...]\n",
             argv[0]);
         exit(1);
     }
