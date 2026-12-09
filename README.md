@@ -1,34 +1,47 @@
-# Puffer Mario — Zero-Demo Reinforcement Learning for Super Mario Bros.
+# Puffer Mario
 
-**Train agents from scratch—with zero human demonstrations or TAS movies—to speedrun Super Mario Bros. across full 32-level Warpless, Any%, and New-Game Minus World glitches, verified frame-for-frame on a real NES emulator.**
+Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-Game Minus World, verified frame-for-frame on QuickNES.
 
 > [!NOTE]
 > **Built on [PufferLib](https://github.com/PufferAI/PufferLib) by Joseph Suarez and PufferAI.**  
-> This project is powered by the PufferLib 5.0 C/CUDA training engine (`src/`), vectorized environment stack, PPO, Protein hyperparameter sweeps, and GPU RND implementation. None of the throughput or sample efficiency here would exist without Joseph Suarez's architecture and leadership in PufferLib.
+> I had to mangle the beautiful, tradcoded core, but this should be adaptable into your own slopfork.  
+> It is still a mess from all the ablations, but the scripts work.  
+> Hypers are no longer optimized.
 
 ---
 
 ## Verified Real-NES Benchmarks (`sim2rom` / QuickNES)
 
-Every result below was evaluated by replaying the trained policy's raw controller inputs inside an unmodified QuickNES 6502 emulator (`sim2rom`) starting cleanly from **New Game (`1-1`)**, with **`obs_strict = 1`** (zero hidden RAM leaks) and **0 sim-to-NES mismatches**.
+Evaluated by replaying raw policy inputs from **New Game (`1-1`)** inside an unmodified QuickNES 6502 emulator (`obs_strict = 1`, `0` sim-to-NES mismatches).
 
-| Category | Verified Result | Deathless Rate | Fastest Clear | Sim / NES Mismatches | Recipe |
+| Category | Verified Result | Deathless | Fastest Clear | Mismatches | Config / Script |
 |---|---|---|---|---|---|
-| **32-Level Warpless** (`1-1` → `8-4`, 0 warps) | **118 / 128 (92.2%)** | 67 / 128 (52.3%) | **19m 54.7s** | 0 | [`recipes/warpless_32.sh`](recipes/warpless_32.sh) |
-| **Any% Speedrun** (`1-1` → `1-2` → `4-1` → `4-2` → `8-1..8-4`) | **127 / 128 (99.2%)** | 95 / 128 (74.2%) | **5m 34.6s** (med 5m 39.9s) | 0 | [`recipes/any_percent.sh`](recipes/any_percent.sh) |
-| **New-Game Minus World** (`1-1` → `1-2` wall-clip → World `-1`) | **64 / 64 (100.0%)** | 63 / 64 (98.4%) | **1m 12.1s** | 0 | [`recipes/minus_world.sh`](recipes/minus_world.sh) |
+| **32-Level Warpless** (`1-1` → `8-4`) | **118 / 128 (92.2%)** | 67 / 128 (52.3%) | **19m 54.7s** | 0 | [`warpless_32.ini`](config/warpless_32.ini) / [`warpless_32.sh`](recipes/warpless_32.sh) |
+| **Any%** (`1-1 → 1-2 → 4-1 → 4-2 → 8-1..8-4`) | **127 / 128 (99.2%)** | 95 / 128 (74.2%) | **5m 34.6s** (med 5m 39.9s) | 0 | [`any_percent.ini`](config/any_percent.ini) / [`any_percent.sh`](recipes/any_percent.sh) |
+| **New-Game Minus World** (`1-1 → 1-2` wall-clip) | **64 / 64 (100.0%)** | 63 / 64 (98.4%) | **1m 12.1s** | 0 | [`minus_world.ini`](config/minus_world.ini) / [`minus_world.sh`](recipes/minus_world.sh) |
 
 ---
 
-## How It Works (The Full Technical Stack, Explained Simply)
+## How It Works
 
-Standard PPO gets stuck in World `1-1` or falls apart on pipe transitions and castle mazes. Solving all three Mario categories from raw pixels/tiles without human demos comes down to five concrete mechanisms working together:
+### 1. Faithful-but-Slow 6502 Recompiler
+`setup.sh` statically translates your `smb1.nes` + `smbdis.asm` disassembly into C++/CUDA (`ocean/mario_sim/`) that matches QuickNES bit-for-bit on physics and RAM edge cases (`0` mismatches).
+- **Why this trade-off:** Most fast NES ports optimize away hardware quirks, whereas this was built to try glitch hunting directly against real 6502 behavior.
+- **Caveat:** Faithful 6502 translation is much slower than a hand-written C Mario engine, and glitch hunting did not turn up any unknown SMB1 glitches. If you just want raw RL throughput rather than bit-exact NES glitches, you should probably swap in a faster environment and keep the training/curriculum stack.
 
-### 1. Recompiled 6502 Engine & Zero-Leak Observation (`obs_strict = 1`)
-- **Static 6502 → C++/CUDA Recompiler (`ocean/mario_sim/`):** Instead of emulating NES video hardware (PPU) millions of times per second, `setup.sh` translates your own `smb1.nes` + `smbdis.asm` disassembly into native C++/CUDA step logic. Even on consumer GPUs, training runs at hundreds of thousands of NES frames per second while matching QuickNES bit-for-bit on gameplay physics.
-- **Zero-Leak Observations (`obs_strict = 1`):** NES RAM holds internal timers, collision bits, and hidden invisible blocks (such as the `4-2` beanstalk block or fake brick gaps). Under `obs_strict = 1` (`mario_sim.h`, `observation.h`), hidden timers and frame counters (`inputs 44–45`) are zeroed out, and visually identical special tiles (`0x44`, `0x5f`, `0x60` → `0x00`; `0x47` → `0x52`) are collapsed so the policy cannot cheat with internal emulator state. A recurrent **GRU** encoder tracks velocity, animation timing, and castle maze memory purely from sequential screen observations.
+### 2. What the Agent Sees (`obs_strict = 1`) & Encoder Architecture
+No raw PPU pixels and **zero HUD state** (`score`, `coins`, `world`, `time`) ever enter the network. Instead, `observation.h` extracts `1,461` structured values (`7,371` expanded features inside [`encoder.cu`](ocean/mario_sim/encoder.cu)) across three branches:
 
-### 2. Three-Tier Prioritized Level Replay (PLR) & Regret
+![What the Policy Sees on a Real NES Frame](docs/obs_what_it_sees.png)
+
+1. **Player Vector (`64` floats → `Linear 32`):** Screen-relative position, velocity (`vx`, `vy`), subpixel phase, body height (`16`/`24`/`32`), ground/duck/climb/swim flags, hitbox, and relative flagpole/vine/shaft offsets. Under `obs_strict = 1`, `16` internal bytes (frame clock `[44]`, interval timer `[45]`, collision/RNG latches) are zeroed.
+2. **Playfield Terrain Grid (`17 × 13` metatiles × `12` channels → `2× Conv2d` → `64`):** Covers the `256 × 208 px` viewport below the HUD with 12 semantic channels (`known`, `visible`, `solid`, `breakable`, `pipe/ledge`, `climbable`, `vine/flag`, `coin`, `spring`, `coverage`, `rel_dx`, `rel_dy`). Under `obs_strict = 1`, visually identical hidden/special tiles (`0x44`, `0x5f`, `0x60` → `0x00` empty; `0x47` → `0x52` brick) collapse so hidden blocks like the `4-2` beanstalk cannot leak.
+3. **Entity Slots (`≤49` active slots × `[23 geom + Emb(72)]` → `Shared MLP 32→32` → `65`):** Compacted active slots (`36` enemy/firebar/Bowser + `9` hammers + `2` fireballs + `2` bouncing blocks) feed `(type, dx, dy, w, h, vx, vy, state_bits, direction, active)` with `timer`/`interval`/`collision` zeroed under `obs_strict = 1`, then aggregate via **Masked Max (`32`) + Mean (`32`) + Count/128 (`1`)**.
+4. **Recurrent Trunk (`[161]` → `2-layer 256-wide MinGRU` → `64` actions + `V(s)`):** Concatenates all three branches into a `256 × 2` `MinGRU` (`policy.c`), carrying velocity and castle-maze turns across `frame_skip = 4` (`15 Hz`) decisions.
+
+![Policy Encoder & MinGRU Architecture](docs/encoder_architecture.png)
+
+### 3. Three-Tier Prioritized Level Replay (PLR) & Regret
 Rather than replaying `1-1` forever after every single death, the trainer maintains an archive of reachable game states across all 32 levels (`pool_archive = 1`) and scores which frontier state to practice next using three signals:
 1. **Learnability `p(1 − p)`:** Highest when the agent succeeds ~50% of the time—near `0` for states that are already mastered (`p ≈ 1`) or currently impossible (`p ≈ 0`).
 2. **MaxMC Value Regret:** Compares the critic's predicted value against the best Monte Carlo return actually observed from that cell, highlighting spots where occasional lucky trajectories prove a better line exists.
@@ -38,29 +51,23 @@ Rather than replaying `1-1` forever after every single death, the trainer mainta
 
 In addition, **`reward_on_exit = 1` + situational `exit_reward`** fixes naive flagpole credit assignment—making sure underground exits, warp pipes (`1-2`, `4-2`), and castle bridges (`8-4` maze) register proper transitions instead of letting safe early deaths or wrong pipes dominate value estimates. All 6 SMB1 sub-area transition pairs and the `8-4` castle loop coordinate are built directly into `mario_sim.h` (`smb_setup_teacher`), so **no external `.fm2` movie file is required**.
 
-### 3. Adaptive Quadtree Archive Cells & `ad_stuck` Splitting
-A fixed `256 px` wide bucket treats an empty bridge and a Hammer Bro ambush right before the flagpole as the same state. **Adaptive cells** fix this by automatically zooming in only where gameplay physics split outcomes:
+### 4. Archive Cells & Maze Splitting
+Static `256 px` wide buckets lump easy straightaways together with lethal jumps or castle maze forks (`4-4`, `7-4`, `8-4`). During Stage 1, adaptive quadtree splitting (`pool_archive_adaptive = 1`, `|z| ≥ 3.0` split / `|z| < 1` merge) plus `ad_stuck` splits (`pool_archive_stuck_attempts = 60–200`) automatically zoom down to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`) around stuck spots; in Warpless Stage 2, pinning fixed `32 × 32 px` squares (`pool_archive_min_level = 3`) gives the cleanest final consistency and record run (`19m 54.7s`).
 
 ![Adaptive Quadtree Split on World 4-4 Castle Maze](docs/scene2_cells_t10.5.png)
 
-- **Variance-Driven Splits (`|z| ≥ 3.0`) & Merges (`|z| < 1`):** Whenever one quadrant of an `(area, x, y)` box has significantly different survival return (`|z| ≥ 3.0`) from its siblings, the cell subdivides recursively up to `pool_archive_max_level` (`level 3` = `32 × 32 px` for Warpless; `level 5` = `8 × 8 px` for pixel-precise Any% and Minus World wall-clips). Cells merge back once returns uniformize.
-- **`ad_stuck` Escapes:** When an archive cell repeatedly fails (`pool_archive_stuck_attempts = 200`, or `60–150` for glitches), it forcibly splits/focuses so the agent can isolate the exact sub-tile pixel (or right castle pipe in `4-4` / `7-4` / `8-4`) needed to survive.
-
-![32-Level Warpless Ablation Matrix](docs/chart_warpless_matrix.png)
-
-### 4. Go-Explore Bursts + GPU RND + Glitch Discovery
-Even with adaptive cells, some progression hinges on non-obvious exploration—like jumping to hit an invisible beanstalk block in `4-2` or crouch-jumping backward into a ceiling pipe for Minus World:
-- **GPU Random Network Distillation (`train.icm = 2` in `src/icm.cu`):** Gives normalized intrinsic reward (`icm_normalize = 1`, `icm_scale = 0.25–0.3`, predictor update fraction `icm_keep = 0.0078125`) whenever the policy visits novel RAM/entity configurations.
-- **Go-Explore Sticky Bursts (`pool_explore = 1`):** Injects structured multi-frame exploration bursts (`pool_explore_hold = 10` for crouch-clips) from high-frontier cells before switching back to the learned policy.
-- **Glitch Reward Filter (`glitch_pay = 20.0` in `game.h`):** Rewards genuine World `-1` (`1-2` wall-clip) entries while rejecting false warp-zone shortcuts (`wrong_mw_exit`).
+### 5. Go-Explore Bursts + GPU RND + Glitch Discovery
+- **GPU Random Network Distillation (`train.icm = 2` in [`src/icm.cu`](src/icm.cu)):** Consumes the same `7,371` expanded semantic features with a separate intrinsic value head (`icm_normalize = 1`, `icm_scale = 0.25–0.3`, update fraction `icm_keep = 0.0078125`). *(Note: `icm = 1` is legacy Pathak ICM and unused; only `icm = 2` or `0` is active.)*
+- **Go-Explore Sticky Bursts (`pool_explore = 1`):** Injects structured macro-action bursts (`pool_explore_hold = 10` for crouch-jump ceiling clips in Minus World) from frontier archive cells.
+- **Glitch Reward Filter (`glitch_pay = 20.0` in [`game.h`](ocean/mario_sim/game.h)):** Rewards genuine World `-1` (`1-2` wall-clip) entries while rejecting false warp-zone shortcuts (`wrong_mw_exit`).
 
 ![World 4-2 Exploration Breakthrough: RND vs Go-Explore Bursts](docs/chart_rnd_vs_burst.png)
 
-### 5. Two-Stage Speedrun Polish (`pool_continue`)
-Once Stage 1 learns full-route survival and glitch mechanics across all target levels, **Stage 2**:
+### 6. Two-Stage Speedrun Polish (`pool_continue`)
+Once Stage 1 builds full route coverage, **Stage 2**:
 1. Turns off exploration noise (`train.icm = 0`, `pool_explore = 0` for Warpless and Any%).
-2. Enables **cross-level continuations** (`pool_continue = 1`, `pool_continue_share = 0.75`) so the GRU sees seamless transitions between worlds (`1-1 → 1-2 → ... → 8-4`).
-3. Adds frame-time pressure (`time_bonus` / `time_target_frames`) and lowers learning rate (`0.00025`) to compress trajectories into true speedruns.
+2. Enables **cross-level continuations** (`pool_continue = 1`, `pool_continue_share = 0.75`) so the `MinGRU` sees seamless transitions across worlds (`1-1 → 1-2 → ... → 8-4`).
+3. Adds frame-time pressure (`time_bonus` / `time_target_frames`) and lowers learning rate (`0.00025`) to compress trajectories into speedruns.
 
 ---
 
