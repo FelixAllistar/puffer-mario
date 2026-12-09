@@ -1,4 +1,4 @@
-# AGENTS.md — Developer & Agent Architecture Notes
+# CLANKERS.md — Developer & Agent Architecture Notes
 
 Detailed implementation specifics, observation layouts, curriculum internals, and operational invariants live here so `README.md` stays short and readable.
 
