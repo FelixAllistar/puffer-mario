@@ -64,21 +64,21 @@ Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that pa
 |---|---|
 | ![Adaptive Quadtree Split on World 4-4](docs/scene2_cells_t10.5.png) | ![The Dilemma: When a Cell is Stuck](docs/scene2_cells_t23.0.png) |
 
-**What `ad_stuck` is — and why it gets stuck:**  
-Quadrant $z$-splitting breaks when a cell is stuck near **0% clear rate everywhere** (like an unsolved castle maze or wall-clip). Because *all* quadrants fail equally, $|z| \approx 0$ and the cell freezes at coarse `256 px` blocks forever. `ad_stuck` (`pool_archive_stuck_attempts`) is a blunt workaround: if a level still fails $>95\%$, force-split any cell after $N$ failed attempts.
+**What `ad_stuck` is — and why that stuck period hurts:**  
+Quadrant $z$-splitting breaks when a cell is stuck near 0% clear rate everywhere (an unsolved castle maze or wall-clip). Because all quadrants fail equally, $|z| \approx 0$ and the cell freezes at `256 px` forever. `ad_stuck` (`pool_archive_stuck_attempts`) tries to break the deadlock by forcing a split after $N$ failed attempts when a level still fails $>95\%$.
 
-**Honest result (Warpless sweeps):**  
-After sweeping everything, **fixed `32 × 32 px` squares (`sq32`) actually beat adaptive cells on 32-level Warpless** — higher win rate *and* fewer cells:
-- **Fixed `32 × 32 px` (`sq32`, no time bonus):** **96.9%** (`62/64`, `32/32` levels) with **`6,602` cells**; adding Stage 2 speed polish (`sq32 + FT`) hit the **`19m 54.7s`** (`118/128 = 92.2%`) record (`6,670` cells).
+The real catch is what happens **during that stuck waiting period**: while grinding out failed attempts before `ad_stuck` fires, the policy is not sampling or splitting fluidly and **overfits to weird, brittle behavior** inside an unsplit box. Setting $N$ too low (`ad_stuck = 60` on Warpless: `0%`, `8,483` cells) shatters `8-4` before the agent solves it; setting $N$ high (`200`) leaves a stuck window where bad habits lock in. Hardcoded attempt counters (`200` for Warpless, `150` for Any%, `60` for Minus World) are a band-aid — cell splitting needs to connect fluidly with the rest of the curriculum instead of relying on magic numbers.
+
+**Fixed vs adaptive results (and sweep caveat):**  
+Hyperparameters were swept for fixed `32 × 32 px` (`sq32`), not re-swept per grid variant, and after Stage 2 speed polish both approaches landed fairly close:
+- **Fixed `32 × 32 px` (`sq32`):** **96.9%** (`62/64`, `6,602` cells) without time bonus; Stage 2 (`sq32 + FT`) hit the **`19m 54.7s`** (`118/128 = 92.2%`, `6,670` cells) record.
 - **Fixed `8 × 8 px` (`sq8`):** **96.1%** (`26,775` cells).
-- **Adaptive (`adss`, `ad_stuck = 200`):** **86.7%** Stage 1 (`7,220` cells) → **91.4%** (`56.3%` deathless, `20m 01.3s`) after Stage 2 (`7,234` cells) — slightly worse win rate and slightly *more* cells than `sq32`.
-- **Adaptive too aggressive (`ad_stuck = 60`):** **0%** (`8,483` cells) — fragmented `8-4` before the policy could solve it.
+- **Adaptive (`adss`, `ad_stuck = 200`):** **86.7%** Stage 1 (`7,220` cells) → **91.4%** (`56.3%` deathless, `20m 01.3s`, `7,234` cells) after Stage 2.
+- On Any% (**99.2%**, `ad_stuck = 150`) and Minus World (**100%**, `ad_stuck = 60`), adaptive cells worked cleanly, while `sq32` was never cleanly re-run there.
 
-However, `adss` (`ad_stuck = 150`) solved all 8/8 Any% levels and reached **99.2% (`127/128`)** on Any%, and `ad_stuck = 60` hit **100% (`64/64`)** on Minus World, whereas `sq32` was never cleanly re-run on Any% or Minus World — so this is still an open trade-off.
-
-**Open ideas to fix `ad_stuck` properly:**
-- **Split on RND novelty variance instead of attempt count:** Instead of splitting blindly after $N$ deaths, split a stuck cell only when RND error or action entropy shows different states inside the box actually explore differently (so novel branches split immediately while hard execution stops shattering into tiny cells).
-- **Split by critic value spread (`pool_archive_split_rule = 1`):** Code already exists for splitting when quadrant $V(s)$ estimates diverge; largely untested vs `ad_stuck` on `Any%` and `Minus World`.
+**Open problem — replacing hardcoded `ad_stuck`:**
+- **Fluid RND / critic triggers instead of attempt timers:** Trigger splits when RND prediction variance, action disagreement, or quadrant critic spread (`pool_archive_split_rule = 1`) indicates distinct states inside a cell, rather than waiting out a fixed death count.
+- **Re-sweep adaptive vs fixed cleanly across Any% and Minus World** so each piece is compared on equal footing.
 
 ### 5. Exploration Bursts, GPU RND & Glitches
 - **GPU RND (`train.icm = 2`):** [Random Network Distillation](https://arxiv.org/abs/1810.12894) (Burda et al., 2018) with a separate intrinsic value head rewards novel states during Stage 1 (`icm = 1` is legacy Pathak ICM and unused).
