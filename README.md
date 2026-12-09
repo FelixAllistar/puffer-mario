@@ -8,11 +8,13 @@ Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-
 > It is still a mess from all the ablations, but the scripts work.  
 > Hypers are no longer optimized.
 
+*(For implementation details, observation offsets, masked inputs, and internal invariants, see [`AGENTS.md`](AGENTS.md) and [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md).)*
+
 ---
 
 ## Verified Real-NES Benchmarks (`sim2rom` / QuickNES)
 
-Evaluated by replaying raw policy inputs from **New Game (`1-1`)** inside an unmodified QuickNES 6502 emulator (`obs_strict = 1`, `0` sim-to-NES mismatches).
+Evaluated from New Game (`1-1`) inside an unmodified QuickNES 6502 emulator (`obs_strict = 1`, zero sim-to-NES mismatches).
 
 | Category | Verified Result | Deathless | Fastest Clear | Mismatches | Config / Script |
 |---|---|---|---|---|---|
@@ -25,56 +27,55 @@ Evaluated by replaying raw policy inputs from **New Game (`1-1`)** inside an unm
 ## How It Works
 
 ### 1. Faithful-but-Slow 6502 Recompiler
-`setup.sh` statically translates your `smb1.nes` + `smbdis.asm` disassembly into C++/CUDA (`ocean/mario_sim/`) that matches QuickNES bit-for-bit on physics and RAM edge cases (`0` mismatches).
-- **Why this trade-off:** Most fast NES ports optimize away hardware quirks, whereas this was built to try glitch hunting directly against real 6502 behavior.
-- **Caveat:** Faithful 6502 translation is much slower than a hand-written C Mario engine, and glitch hunting did not turn up any unknown SMB1 glitches. If you just want raw RL throughput rather than bit-exact NES glitches, you should probably swap in a faster environment and keep the training/curriculum stack.
+`setup.sh` statically translates `smb1.nes` and `smbdis.asm` into C++/CUDA (`ocean/mario_sim/`) so simulation physics and RAM edge cases match QuickNES bit-for-bit. Most fast NES ports optimize away hardware quirks, whereas this was originally built for glitch hunting against real 6502 behavior. That makes it much slower than a hand-written C Mario engine, and glitch hunting did not turn up any unknown SMB1 glitches — if you want raw RL throughput rather than bit-exact NES glitches, you should probably swap in a lighter environment.
 
-### 2. What the Agent Sees (`obs_strict = 1`) & Encoder Architecture
-No raw PPU pixels and **zero HUD state** (`score`, `coins`, `world`, `time`) ever enter the network. Instead, `observation.h` extracts `1,461` structured values (`7,371` expanded features inside [`encoder.cu`](ocean/mario_sim/encoder.cu)) across three branches:
+### 2. What the Agent Sees & Model Architecture
+Instead of rendering NES video frames, the environment passes a structured game state through three encoders into a 2-layer `256`-wide `MinGRU` ([Feng et al., 2024](https://arxiv.org/abs/2410.01201)):
 
 ![What the Policy Sees on a Real NES Frame](docs/obs_what_it_sees.png)
 
-1. **Player Vector (`64` floats → `Linear 32`):** Screen-relative position, velocity (`vx`, `vy`), subpixel phase, body height (`16`/`24`/`32`), ground/duck/climb/swim flags, hitbox, and relative flagpole/vine/shaft offsets. Under `obs_strict = 1`, `16` internal bytes (frame clock `[44]`, interval timer `[45]`, collision/RNG latches) are zeroed.
-2. **Playfield Terrain Grid (`17 × 13` metatiles × `12` channels → `2× Conv2d` → `64`):** Covers the `256 × 208 px` viewport below the HUD with 12 semantic channels (`known`, `visible`, `solid`, `breakable`, `pipe/ledge`, `climbable`, `vine/flag`, `coin`, `spring`, `coverage`, `rel_dx`, `rel_dy`). Under `obs_strict = 1`, visually identical hidden/special tiles (`0x44`, `0x5f`, `0x60` → `0x00` empty; `0x47` → `0x52` brick) collapse so hidden blocks like the `4-2` beanstalk cannot leak.
-3. **Entity Slots (`≤49` active slots × `[23 geom + Emb(72)]` → `Shared MLP 32→32` → `65`):** Compacted active slots (`36` enemy/firebar/Bowser + `9` hammers + `2` fireballs + `2` bouncing blocks) feed `(type, dx, dy, w, h, vx, vy, state_bits, direction, active)` with `timer`/`interval`/`collision` zeroed under `obs_strict = 1`, then aggregate via **Masked Max (`32`) + Mean (`32`) + Count/128 (`1`)**.
-4. **Recurrent Trunk (`[161]` → `2-layer 256-wide MinGRU` → `64` actions + `V(s)`):** Concatenates all three branches into a `256 × 2` `MinGRU` (`policy.c`), carrying velocity and castle-maze turns across `frame_skip = 4` (`15 Hz`) decisions.
+- **Visible tiles (CNN):** A small 2-layer CNN reads the `17 × 13` tile grid around Mario (ground, pipes, bricks, coins, vines).
+- **Mario state (MLP):** A linear layer encodes Mario's position, speed, size, posture, and distances to nearby shafts or flagpoles.
+- **Active objects (shared MLP + pooling):** Enemies, moving platforms, hammers, fireballs, and power-ups run through a shared per-object MLP and are max/mean pooled so any number of on-screen objects produces a fixed-size summary.
+- **Recurrent trunk & outputs:** The three branches concatenate into the `MinGRU`, which carries timing and castle maze turns across `frame_skip = 4` decisions before predicting 64 NES controller combinations and a value estimate.
+- **Zero-leak mode (`obs_strict = 1`):** Internal RAM clocks and hidden blocks (such as the `4-2` invisible beanstalk block) are masked out so the policy only sees what is visible on screen. Exact tensor shapes and masked byte indices are documented in [`AGENTS.md`](AGENTS.md).
 
 ![Policy Encoder & MinGRU Architecture](docs/encoder_architecture.png)
 
-### 3. Three-Tier Prioritized Level Replay (PLR) & Regret
-Rather than replaying `1-1` forever after every single death, the trainer maintains an archive of reachable game states across all 32 levels (`pool_archive = 1`) and scores which frontier state to practice next using three signals:
-1. **Learnability `p(1 − p)`:** Highest when the agent succeeds ~50% of the time—near `0` for states that are already mastered (`p ≈ 1`) or currently impossible (`p ≈ 0`).
-2. **MaxMC Value Regret:** Compares the critic's predicted value against the best Monte Carlo return actually observed from that cell, highlighting spots where occasional lucky trajectories prove a better line exists.
-3. **Staleness:** Decays priority boosts slowly (`pool_staleness = 0.3`) so mastered earlier worlds keep getting refreshed and never suffer catastrophic forgetting.
+### 3. Three-Tier Curriculum (PLR, MaxMC Regret, & Learnability Split)
+Rather than replaying `1-1` forever after every death, the trainer maintains an archive of reachable game states across levels and allocates practice in three steps:
+1. **Pick a level:** Weight levels by their level-start failure rate (with a uniform floor so solved levels stay fresh).
+2. **Level start vs saved states:** Split practice within that level between fresh starts and archived states using SFL learnability $p(1 - p)$ ([Rutherford et al., 2024](https://arxiv.org/abs/2408.15099)), shifting toward full runs as the level becomes winnable.
+3. **Pick an archive cell:** Rank saved states inside the level using **MaxMC value regret** — the best discounted return seen from a cell minus the critic's predicted value ([Jiang et al., 2021](https://arxiv.org/abs/2110.02439); building on **PLR**, [Jiang et al., 2021](https://arxiv.org/abs/2010.03934)) — mixed with staleness. Per-cell learnability scoring is turned off (`pool_learnability = 0`).
 
 ![PLR Curriculum and Flagpole Credit Assignment](docs/scene1_plr_t19.0.png)
 
-In addition, **`reward_on_exit = 1` + situational `exit_reward`** fixes naive flagpole credit assignment—making sure underground exits, warp pipes (`1-2`, `4-2`), and castle bridges (`8-4` maze) register proper transitions instead of letting safe early deaths or wrong pipes dominate value estimates. All 6 SMB1 sub-area transition pairs and the `8-4` castle loop coordinate are built directly into `mario_sim.h` (`smb_setup_teacher`), so **no external `.fm2` movie file is required**.
+`reward_on_exit = 1` and situational `exit_reward` prevent early flagpole exploits and score pipe/maze transitions properly across `1-2`, `2-2`, `4-2`, `7-2`, and `8-4`. Those route pairs and the `8-4` castle loop coordinate are built directly into `mario_sim.h`, so no external `.fm2` movie file is required.
 
 ### 4. Archive Cells & Maze Splitting
-Static `256 px` wide buckets lump easy straightaways together with lethal jumps or castle maze forks (`4-4`, `7-4`, `8-4`). During Stage 1, adaptive quadtree splitting (`pool_archive_adaptive = 1`, `|z| ≥ 3.0` split / `|z| < 1` merge) plus `ad_stuck` splits (`pool_archive_stuck_attempts = 60–200`) automatically zoom down to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`) around stuck spots; in Warpless Stage 2, pinning fixed `32 × 32 px` squares (`pool_archive_min_level = 3`) gives the cleanest final consistency and record run (`19m 54.7s`).
+Fixed `256 px` sections lump safe terrain together with lethal jumps or castle maze forks (`4-4`, `7-4`, `8-4`). During Stage 1, adaptive quadtree splitting (`pool_archive_adaptive = 1`, splitting when quadrant returns diverge) plus `ad_stuck` forced splits zoom down to `32 × 32 px` or `8 × 8 px` around hard spots; in Warpless Stage 2, pinning fixed `32 × 32 px` squares (`pool_archive_min_level = 3`) gives the cleanest final speed polish.
 
 ![Adaptive Quadtree Split on World 4-4 Castle Maze](docs/scene2_cells_t10.5.png)
 
-### 5. Go-Explore Bursts + GPU RND + Glitch Discovery
-- **GPU Random Network Distillation (`train.icm = 2` in [`src/icm.cu`](src/icm.cu)):** Consumes the same `7,371` expanded semantic features with a separate intrinsic value head (`icm_normalize = 1`, `icm_scale = 0.25–0.3`, update fraction `icm_keep = 0.0078125`). *(Note: `icm = 1` is legacy Pathak ICM and unused; only `icm = 2` or `0` is active.)*
-- **Go-Explore Sticky Bursts (`pool_explore = 1`):** Injects structured macro-action bursts (`pool_explore_hold = 10` for crouch-jump ceiling clips in Minus World) from frontier archive cells.
-- **Glitch Reward Filter (`glitch_pay = 20.0` in [`game.h`](ocean/mario_sim/game.h)):** Rewards genuine World `-1` (`1-2` wall-clip) entries while rejecting false warp-zone shortcuts (`wrong_mw_exit`).
+### 5. Exploration Bursts, GPU RND & Glitches
+- **GPU RND (`train.icm = 2`):** [Random Network Distillation](https://arxiv.org/abs/1810.12894) (Burda et al., 2018) with a separate intrinsic value head rewards novel states during Stage 1 exploration (`icm = 1` is legacy Pathak ICM and unused).
+- **Go-Explore sticky bursts (`pool_explore = 1`):** [Go-Explore](https://arxiv.org/abs/2004.12919)-style macro-action bursts from frontier archive cells help reach hidden vines and crouch-jump ceiling clips.
+- **Glitch filter (`glitch_pay`):** Rewards genuine Minus World entries from `1-2` while flagging normal exits so the policy cannot farm ordinary clears.
 
 ![World 4-2 Exploration Breakthrough: RND vs Go-Explore Bursts](docs/chart_rnd_vs_burst.png)
 
-### 6. Two-Stage Speedrun Polish (`pool_continue`)
-Once Stage 1 builds full route coverage, **Stage 2**:
+### 6. Two-Stage Speedrun Polish
+Once Stage 1 learns full-route survival and glitch mechanics across all target levels, **Stage 2**:
 1. Turns off exploration noise (`train.icm = 0`, `pool_explore = 0` for Warpless and Any%).
-2. Enables **cross-level continuations** (`pool_continue = 1`, `pool_continue_share = 0.75`) so the `MinGRU` sees seamless transitions across worlds (`1-1 → 1-2 → ... → 8-4`).
-3. Adds frame-time pressure (`time_bonus` / `time_target_frames`) and lowers learning rate (`0.00025`) to compress trajectories into speedruns.
+2. Enables cross-level continuations (`pool_continue = 1`, `pool_continue_share = 0.75`) so the `MinGRU` sees seamless transitions between worlds (`1-1 → 1-2 → ... → 8-4`).
+3. Adds frame-time pressure (`time_bonus` / `time_target_frames`) and lowers learning rate (`0.00025`) to compress trajectories into true speedruns.
 
 ---
 
 ## Quick Start
 
 ### 1. Supply Your Own Game Inputs
-Because this repository contains **no copyrighted Nintendo binaries or disassemblies**, place your own copies of these two files under `inputs/` (verified by SHA-256 in `setup.sh`):
+Because this repository contains no copyrighted Nintendo binaries or disassemblies, place your own copies of these two files under `inputs/` (verified by SHA-256 in `setup.sh`):
 
 | Path | Description | Expected SHA-256 |
 |---|---|---|
@@ -91,7 +92,7 @@ This checks SHA-256 hashes, downloads `raylib-5.5_linux_amd64` if needed, builds
 
 ### 3. Train a Speedrunner (Saved Preset Configs or Two-Stage Scripts)
 
-All three verified presets are saved as standalone, human-editable `.ini` files alongside the live default [`config/mario_sim.ini`](config/mario_sim.ini). See **[`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md)** for what every knob controls, how to turn features on/off, GPU scaling, and which flags are legacy/unused.
+All three verified presets are saved as standalone, human-editable `.ini` files alongside the live default [`config/mario_sim.ini`](config/mario_sim.ini). See [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) for what every knob controls, GPU scaling, and which flags are legacy/unused.
 
 | Category | Saved `.ini` Preset | Two-Stage Script | Direct Stage 1 Command |
 |---|---|---|---|
@@ -143,19 +144,32 @@ python3 video/ghosts.py captures/1-1 ghosts_1-1.mp4     # requires numpy, Pillow
 
 | Path | Description |
 |---|---|
-| [`ocean/mario_sim/`](ocean/mario_sim/) | Environment (`mario_sim.h`, `game.h`, `observation.h`), 6502 static translator, archive/PLR teacher, real-NES evaluators (`sim2rom*.cpp`) |
+| [`ocean/mario_sim/`](ocean/mario_sim/) | 6502 static translator, environment, archive/PLR teacher, `sim2rom` evaluators |
 | [`ocean/retro/`](ocean/retro/) | QuickNES emulator core (LGPL-2.1) and NES validation helpers |
-| [`src/`](src/) | **PufferLib 5.0** C/CUDA trainer (PPO, Protein sweeps, GPU RND/ICM in [`src/icm.cu`](src/icm.cu)) |
-| [`config/`](config/) | Live [`mario_sim.ini`](config/mario_sim.ini), [`default.ini`](config/default.ini), plus saved [`warpless_32.ini`](config/warpless_32.ini), [`any_percent.ini`](config/any_percent.ini), and [`minus_world.ini`](config/minus_world.ini) |
-| [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) | Master guide to active knobs, category diffs, GPU scaling, and legacy/deprecated flags |
-| [`recipes/`](recipes/) | Verified training pipelines (`warpless_32.sh`, `any_percent.sh`, `minus_world.sh`) |
-| [`docs/`](docs/) | Visual charts and architecture diagrams used in documentation |
+| [`src/`](src/) | PufferLib 5.0 C/CUDA trainer (PPO, Protein sweeps, GPU RND) |
+| [`config/`](config/) | Live [`mario_sim.ini`](config/mario_sim.ini), [`default.ini`](config/default.ini), and presets [`warpless_32.ini`](config/warpless_32.ini), [`any_percent.ini`](config/any_percent.ini), [`minus_world.ini`](config/minus_world.ini) |
+| [`AGENTS.md`](AGENTS.md) | Developer & coding-agent reference (encoder details, RAM masks, curriculum internals, test protocol) |
+| [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) | Guide to active knobs, category diffs, GPU scaling, and legacy flags |
+| [`recipes/`](recipes/) | Two-stage training scripts (`warpless_32.sh`, `any_percent.sh`, `minus_world.sh`) |
+| [`docs/`](docs/) | Architecture diagrams and charts |
 | [`video/`](video/) | Multi-attempt NES ghost overlay capture and MP4 compositor |
+
+---
+
+## References
+
+- **PufferLib:** Joseph Suarez et al., [github.com/PufferAI/PufferLib](https://github.com/PufferAI/PufferLib)
+- **Prioritized Level Replay (PLR):** Jiang, Grefenstette, & Rocktäschel (2021), [arXiv:2010.03934](https://arxiv.org/abs/2010.03934)
+- **Replay-Guided Adversarial Environment Design (MaxMC / Robust PLR):** Jiang et al. (2021), [arXiv:2110.02439](https://arxiv.org/abs/2110.02439)
+- **Sampling for Learnability (SFL):** Rutherford et al. (2024), [arXiv:2408.15099](https://arxiv.org/abs/2408.15099)
+- **Go-Explore:** Ecoffet et al. (2021), [arXiv:2004.12919](https://arxiv.org/abs/2004.12919)
+- **Random Network Distillation (RND):** Burda et al. (2018), [arXiv:1810.12894](https://arxiv.org/abs/1810.12894)
+- **MinGRU (*Were RNNs All We Needed?*):** Feng et al. (2024), [arXiv:2410.01201](https://arxiv.org/abs/2410.01201)
 
 ---
 
 ## Credits & Legal
 
-- **PufferLib ([github.com/PufferAI/PufferLib](https://github.com/PufferAI/PufferLib)):** Created and led by **Joseph Suarez** and **PufferAI** (`LICENSE.PufferLib`). This codebase builds directly on PufferLib 5.0's C/CUDA engine.
+- **PufferLib ([github.com/PufferAI/PufferLib](https://github.com/PufferAI/PufferLib)):** Created and led by **Joseph Suarez** and **PufferAI** (`LICENSE.PufferLib`).
 - **Third-Party Components:** See [`THIRD_PARTY.md`](THIRD_PARTY.md) for QuickNES (LGPL-2.1), raylib (zlib), and `smbdis.asm` disassembly attribution.
-- **License:** MIT ([`LICENSE`](LICENSE)), except QuickNES (`ocean/retro/nes_emu/`, LGPL-2.1). **No Nintendo ROMs, disassemblies, TAS movies, or ROM-derived binaries ship in this repository**; all generated outputs stay inside git-ignored `build/`.
+- **License:** MIT ([`LICENSE`](LICENSE)), except QuickNES (`ocean/retro/nes_emu/`, LGPL-2.1). No Nintendo ROMs, disassemblies, TAS movies, or ROM-derived binaries ship in this repository; all generated outputs stay inside git-ignored `build/`.
