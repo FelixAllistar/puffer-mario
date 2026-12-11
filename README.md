@@ -29,20 +29,21 @@ Evaluated from New Game (`1-1`) inside an unmodified QuickNES 6502 emulator (`ob
 `setup.sh` statically translates `smb1.nes` and `smbdis.asm` into C++ (`ocean/mario_sim/`) so simulation physics and RAM quirks match QuickNES bit-for-bit. Most fast NES ports optimize away hardware edge cases, whereas this was built for glitch hunting against real 6502 behavior. That makes it slower than a hand-written C Mario port, and glitch hunting did not turn up unknown SMB1 glitches — if you want raw RL throughput rather than bit-exact NES glitches, you should probably swap in a lighter environment.
 
 ### 2. What the Agent Sees & Model Architecture
-The policy takes a structured game-state view through three small encoders merged into a 2-layer `256`-wide `MinGRU` ([Feng et al., 2024](https://arxiv.org/abs/2410.01201)):
+The policy reads a zero-leak structured view of the NES frame (`obs_strict = 1`, `1,461` raw floats) through three small encoders merged into a 2-layer `256`-wide `MinGRU` ([Feng et al., 2024](https://arxiv.org/abs/2410.01201)):
 
 ![What the Policy Sees on a Real NES Frame](docs/obs_what_it_sees.png)
 
-- **Visible tiles (CNN):** A small 2-layer CNN reads the `17 × 13` grid of visible tiles around Mario (ground, pipes, bricks, coins, vines).
-- **Mario state (MLP):** A linear layer encodes Mario's position, speed, size, posture, and distances to nearby flagpoles or vines.
-- **Active objects (shared MLP + pooling):** Enemies, platforms, hammers, fireballs, and power-ups run through a shared per-object MLP and are max/mean pooled so any number of on-screen objects works cleanly.
-- **Recurrent trunk & outputs:** The merged vector enters the `MinGRU`, which tracks velocity and castle maze turns across `frame_skip = 4` steps before outputting 64 NES controller actions and a value estimate.
-- **Zero-leak mode (`obs_strict = 1`):** Internal RAM timers and hidden invisible blocks (such as the `4-2` beanstalk block) are masked out so the policy only sees what is visible on screen. Exact offsets live in [`CLANKERS.md`](CLANKERS.md).
+- **Visible tiles (2-layer CNN):** The `17 × 13` grid of visible tiles expands on-GPU into 12 semantic channels, runs through two `3 × 3` conv layers (`s=2`, then `s=1`), and projects `504 → 64`.
+- **Mario state (MLP):** `64` kinematic scalars (position, velocity, power-up size, posture, flagpole/vine offsets; `16` internal RAM timers zeroed) project `64 → 32`.
+- **Active objects (shared MLP + DeepSet pool):** Up to `49` active slots (enemies, platforms, hammers, fireballs, power-ups; empty slots skipped) pass through a shared `95 → 32 → 32` MLP (`23` geometry/state floats + `72`-way one-hot type) and max/mean pool (`+ count/128`) into `65` features.
+- **Recurrent trunk & outputs:** The concatenated `161`-d vector projects to `256` into a 2-layer `MinGRU`, which tracks velocity and castle maze turns across `frame_skip = 4` steps before outputting `64` NES actions and extrinsic value $V_{\text{ext}}(s)$. Under `obs_strict = 1`, internal RAM timers and invisible blocks (such as the `4-2` vine block) are masked out (`0` QuickNES mismatches; exact offsets live in [`CLANKERS.md`](CLANKERS.md)).
 
-![Policy Encoder & MinGRU Architecture](docs/encoder_architecture.png)
+![Policy Encoder, MinGRU Trunk & Auxiliary GPU RND](docs/encoder_architecture.png)
 
 ### 3. Why PufferLib First, Then Parallel Frontier Archives (3-Tier PLR)
 Most older SMB1 RL work ran small agent counts and overfit to `1-1` or a handful of stages. Because PufferLib gives fast iteration speed, huge agent counts, and built-in Protein sweeps, **plain on-policy PPO with zero archive already solved 25 of 32 levels at >=7/8** (`197 / 256` across all 32 levels, 0 mismatches), plateauing at `0/8` only on 7 hard stages (`1-3`, `4-4`, `5-3`, `7-4`, `8-1`, `8-3`, `8-4`).
+
+![Plain PufferLib PPO Sweep Across All 32 Levels](docs/ppo_sweep_32_matrix.png)
 
 Standard rollouts from `1-1` still waste millions of frames replaying early worlds before ever reaching castle mazes or late jumps, while saving every frame dumps redundant states into memory. To close those last 7 stages — and train all 32 levels in parallel with a compact archive — resets run in three tiers (`pool_blocks = 4`):
 
@@ -59,9 +60,9 @@ Standard rollouts from `1-1` still waste millions of frames replaying early worl
 ### 4. Adaptive Cells vs Fixed Grid, `ad_stuck`, & Open Problems
 Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that parallel archive small: start with wide `256 px` cells and only subdivide where quadrant win rates statistically diverge ($|z| \ge 3.0$), up to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`).
 
-| Adaptive Quadtree Split (`4-4` Castle Maze) | The `ad_stuck` Dilemma (`8-4`) |
+| Dynamic Adaptive Quadtree Cells (`1-1` & `4-4`, Real 3B Archive) | The `ad_stuck` Dilemma (`8-4`, Real 3B Archive) |
 |---|---|
-| ![Adaptive Quadtree Split on World 4-4](docs/scene2_cells_t10.5.png) | ![The Dilemma: When a Cell is Stuck](docs/scene2_cells_t23.0.png) |
+| ![Dynamic Adaptive Quadtree Cells on 1-1 and 4-4](docs/scene2_cells_t10.5.png) | ![The ad_stuck Dilemma on World 8-4](docs/scene2_cells_t23.0.png) |
 
 **What `ad_stuck` is — and why that stuck period hurts:**  
 Quadrant $z$-splitting breaks when a cell is stuck near 0% clear rate everywhere (an unsolved castle maze or wall-clip). Because all quadrants fail equally, $|z| \approx 0$ and the cell freezes at `256 px` forever. `ad_stuck` (`pool_archive_stuck_attempts`) tries to break the deadlock by forcing a split after $N$ failed attempts when a level still fails $>95\%$.
