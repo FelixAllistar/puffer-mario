@@ -36,7 +36,6 @@
 
 // Project
 #include "ini.h"
-#include "sweep_history.h"
 
 #ifdef PRECISION_FLOAT
 typedef float precision_t;
@@ -89,13 +88,6 @@ typedef struct {
     precision_t* data;
     int64_t shape[PUF_MAX_DIMS];
 } Prec;
-
-// A multi-head direct policy can accumulate hundreds of nats. BF16 rounding
-// of that sum changes PPO ratios even when the policy has not changed.
-typedef Prec LogProb;
-typedef precision_t logprob_t;
-__host__ __device__ float logprob_to_float(logprob_t v) { return to_float(v); }
-__host__ __device__ logprob_t logprob_from_float(float v) { return from_float(v); }
 
 __host__ __device__ int ndim(int64_t* shape) {
     int n = 0;
@@ -261,9 +253,6 @@ void alloc_register(Allocator* a, Long* t) {
 void alloc_register(Allocator* a, Int* t) {
     _alloc_register(a, (void**)&t->data, t->shape, sizeof(int));
 }
-void alloc_register(Allocator* a, Byte* t) {
-    _alloc_register(a, (void**)&t->data, t->shape, sizeof(unsigned char));
-}
 
 void alloc_create(Allocator* alloc) {
     assert(cudaMalloc(&alloc->mem, alloc->total_bytes) == cudaSuccess
@@ -325,11 +314,6 @@ typedef struct {
     float ent_coef;
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
-    float magnet_coef;
-    float min_magnet_coef_ratio;
-    bool anneal_magnet_coef;
-    float magnet_tau;
-    bool magnet_reverse;
     float gamma;
     float gae_lambda;
     bool vtrace;
@@ -339,16 +323,14 @@ typedef struct {
     bool reset_every_horizon;
     bool cudagraphs;
     bool profile;
-    bool eval_greedy;  // Enabled only by eval_make, never during training.
-    int enemy_greedy;  // Match only: -1 follows eval_greedy; 0/1 sets the enemy policy's mode (base.enemy_greedy).
     int rank;
     int world_size;
     int gpu_id;
     int num_threads;
     int seed;
-    int icm;  // train.icm: curiosity reward, 1 = ICM, 2 = RND (src/icm.cu)
-    float icm_scale, icm_beta, icm_lr, icm_gamma, icm_keep, icm_grad_clip, icm_reward_clip;
-    int icm_hidden, icm_features, icm_normalize, icm_rows, icm_episodic;
+    int rnd;  // train.rnd: GPU RND curiosity (0 = off, 1 = on; src/rnd.cu)
+    float rnd_scale, rnd_lr, rnd_gamma, rnd_keep, rnd_grad_clip, rnd_reward_clip;
+    int rnd_hidden, rnd_features, rnd_normalize, rnd_rows, rnd_episodic;
 } Hypers;
 
 // Rank / device context for one process in a multi-GPU train job.
@@ -368,19 +350,15 @@ typedef struct ObsTensor {
 // Each rollout buffer manages a constant subset of environments
 // Simulation + inference overlap across buffers
 // Note: experimental async path adds an extra slot dimension.
-#if PUF_PACKED_MASK
-typedef Byte RolloutMask;
-#else
-typedef Prec RolloutMask;
-#endif
 struct RolloutBuf {
     Prec observations;  // (horizon, agents, input_size)
+    Prec initial_states;
     Float actions;      // (horizon, agents, num_atns) float32: large discrete IDs
     Prec values;        // (horizon, agents)
-    LogProb logprobs;   // Direct-action joint probabilities retain FP32 precision.
+    Prec logprobs;      // ...
     Prec rewards;
     Prec terminals;
-    RolloutMask action_mask;  // Binary-only envs may opt into packed archival storage.
+    Prec action_mask;   // (horizon, agents, mask_size)
 };
 
 // Buffers are initialized as raw structs with only shape information.
@@ -395,20 +373,15 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
     bufs->logprobs     = {.shape = {T, B}};
     bufs->rewards      = {.shape = {T, B}};
     bufs->terminals    = {.shape = {T, B}};
-#if PUF_PACKED_MASK
-    mask_size = (mask_size + 7) / 8;
-#endif
-    bufs->action_mask = {.shape = {T, B, mask_size}};
+    bufs->action_mask  = {.shape = {T, B, mask_size}};
     Prec* prec_fields[] = {
-        &bufs->observations, &bufs->values,
-        &bufs->rewards, &bufs->terminals,
+        &bufs->observations, &bufs->values, &bufs->logprobs,
+        &bufs->rewards, &bufs->terminals, &bufs->action_mask,
     };
     for (int i = 0; i < (int)(sizeof(prec_fields) / sizeof(prec_fields[0])); i++) {
         alloc_register(alloc, prec_fields[i]);
     }
     alloc_register(alloc, &bufs->actions);
-    alloc_register(alloc, &bufs->logprobs);
-    alloc_register(alloc, &bufs->action_mask);
 }
 
 // Rank-2 or rank-3 time-major tensor. F==0 means rank-2 (zero-terminated shape);
@@ -431,11 +404,6 @@ Float puf_time_view(Float p, int start_t, int T) {
         .data = p.data + (long)start_t * B * stride_f,
         .shape = {T, B, F},
     };
-}
-
-Byte puf_time_view(Byte p, int start_t, int T) {
-    return {.data = p.data + (long)start_t * p.shape[1] * p.shape[2],
-        .shape = {T, p.shape[1], p.shape[2]}};
 }
 
 RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
@@ -474,11 +442,9 @@ struct VecEnv {
     pthread_t* threads;
     float* accum;
     int num_workers;
-    bool main_thread;  // Rendered CPU envs may draw inside puf_step.
     // GPU log reduce scratch (unused on CPU)
     float* log_scratch;
 #ifdef PUF_CPU_STEP_VALUES
-    // This step's value predictions per physical agent row (CPU envs only).
     float* step_values;
     precision_t* step_values_raw;
 #endif
@@ -499,7 +465,6 @@ struct EnvBuf {
 // (shared with train); frozen policies use their own activ_alloc.
 typedef struct {
     bool frozen;
-    int hidden, layers;
     Arch arch;
     Weights weights;
     Allocator params_alloc;
@@ -553,101 +518,47 @@ const char* LOSS_NAMES[] = {
     "loss/kl",
     "loss/clipfrac",
     "importance",
-    "loss/magnet_kl",
 };
 
 typedef struct {
-    unsigned long long* stamps;  // device [learners][2][NUM_TE]; globaltimer ns
-    cudaEvent_t* rollout_ev;  // GPU [EV_T * horizon]; rendered CPU [NUM_EV]
+    unsigned long long* stamps;  // device [2 * NUM_TE]; globaltimer ns
+    cudaEvent_t* rollout_ev;  // GPU [EV_T * horizon]; null on CPU
     float accum[NUM_PROF];
     int skip_rollout_time;
 } Profile;
 
-// League file (base.league), one member per line; learners train side by side in one run:
-//   NAME HIDDENxLAYERS [frozen=PATH | init=PATH] [opponents=A,B] [weight=W] [train.KEY=VALUE ...]
-// frozen= members only play (horizon and total_timesteps stay shared). The first learner is the
-// main one (sweep score, plain checkpoint names, base.load_model_path). Each learner plays every
-// member, itself included, unless opponents= narrows it; weight= scales its share of games;
-// train.* overrides its [train] keys. Learners save NAME_STEP.bin and log NAME/loss/*.
-// Snapshot pool: a frozen member with pool=A,B swaps its weights every swap=STEPS agent steps
-// for one of the learners' saved checkpoints, sampled by PFSP (pfsp=hard (1-p)^2, var p(1-p),
-// uniform; p = the learners' Laplace score against that snapshot, from env hist_score_bank_K).
-// reset=STEPS restarts a learner from its starting weights (init= or its random init) with fresh
-// optimizer state; its last weights are saved and join the pools first. league.txt logs both.
-#define LEAGUE_MAX 16
-typedef struct {
-    char name[32];
-    char path[512];
-    int hidden, layers;
-    bool frozen;
-    float weight;
-    unsigned opponents;  // member bitmask
-    unsigned pool;       // learner bitmask whose checkpoints this frozen member draws from
-    int pfsp;            // 0 hard, 1 var, 2 uniform
-    long swap, reset;    // agent steps; 0 = never
-    long next;           // agent step of the next swap or reset
-    int entry;           // pool entry in this bank, -1 = its frozen= weights
-    Dict train;
-} Member;
-
-// One saved learner checkpoint and the learners' score against it while it held a frozen bank.
-typedef struct {
-    char path[512];
-    int learner;
-    double score, games;
-} PoolEntry;
-
-struct Icm;  // src/icm.cu
-// Training state of one trainable policy: learners[i] trains policies[i], and frozen
-// policies follow the learners. Each learner has its own hypers (league overrides).
-typedef struct {
-    Hypers hypers;
-    int rows;                // learner rows over all buffers, without pad rows
-    Policy magnet;           // EMA/anchor of the policy; used when magnet_coef > 0
-    Activations magnet_activs;
-    Allocator magnet_grads;  // unused weight grads registered by arch_reg_train
-    Weights actor_weights;   // async rollout snapshot; unused when async=0
-    Allocator weight_alloc;
-    Prec actor_param;        // async flat actor params
-    Activations train_activs;
-    Allocator grads_alloc;
-    Prec grad;
-    Muon muon;
-    RolloutBuf train_rollouts;  // transposed copy of this learner's rows (+ pad rows)
-    Prec initial_states;     // (slots, L, rows, H) carry snapshots; empty if reset_every_horizon
-    Prec train_state;        // (L, A, H) carry in env order; graph reads with dest_off
-    Prec minibatch_mask;     // Unpacked before the unchanged PPO kernels.
-    TrainGraph train_buf;
-    PPOBufs ppo_bufs;
-    float* losses;           // device loss accumulator (NUM_LOSSES)
-    cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
-    struct Icm* icm;         // train.icm; NULL when off
-} Learner;
+struct Rnd;  // src/rnd.cu
 
 typedef struct PuffeRL {
-    Policy* policies;        // [num_policies]; learners first, then frozen
+    Policy* policies;        // [num_policies]; policies[0] trainable, rest frozen
     int num_policies;
-    Learner* learners;       // [num_learners]
-    int num_learners;
-    Member* league;          // [league_size] base.league members; NULL without a league
-    int league_size;
-    PoolEntry* pool;         // league snapshot pool, [pool_size]
-    int pool_size;
-    Allocator activ_alloc;   // train + learner rollout (shared)
+    struct Rnd* rnd;         // train.rnd; NULL when off
+    Weights actor_weights; // async rollout snapshot of policies[0]; unused when async=0
+    Activations train_activs;
+    Allocator weight_alloc;      // async actor weights
+    Allocator grads_alloc;
+    Allocator activ_alloc;       // train + primary rollout (shared)
     VecEnv* vec;
+    Muon muon;
     ncclComm_t nccl_comm;  // NCCL communicator for multi-GPU
     Hypers hypers;
     bool is_continuous;  // True if all action dimensions are continuous (size==1)
     RolloutBuf rollouts;
+    RolloutBuf train_rollouts;  // Pre-allocated transposed copy for train_impl
     EnvBuf env;
-    Prec sampling_logits;  // Discrete policies share sampling, not inference or RNG.
-    Prec sampling_mask;    // One step, only for packed rollout masks.
+    TrainGraph train_buf;
+    Prec train_state;  // (L, A, H) carry in env order; graph reads with dest_off
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
+    cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
     cudaStream_t* streams;  // per-buffer raw CUDA streams
     cudaStream_t default_stream;  // main-thread stream (captured once at init)
     cudaStream_t train_stream;    // dedicated learner stream (always non-default)
     int* act_sizes;        // device ACT_SIZES (NUM_ATNS ints)
+    float* losses;         // device loss accumulator (NUM_LOSSES)
+    PPOBufs ppo_bufs; // Pre-allocated buffers for ppo_loss_fwd_bwd
+    Prec actor_param;      // async flat actor params
+    Prec grad;
     long* rng_offset;      // device counters (num_buffers+1)
     Profile profile;
     nvmlDevice_t nvml_device;
@@ -695,11 +606,11 @@ __global__ void sample_logits(
         int* act_sizes,            // (NUM_ATNS,)
         float* actions,            // (B, num_atns) float32 rollout store
         float* env_actions,        // (B, num_atns) env dispatch
-        logprob_t* logprobs,       // (B,)
+        precision_t* logprobs,     // (B,)
         precision_t* value_out,    // (B,)
         curandStatePhilox4_32_10_t* rng_states,
         precision_t* action_mask,  // (B, A_total); always allocated
-        int mask_stride, Env* sampling_envs, int row_start, bool greedy = false) {
+        int mask_stride) {
     int B = dec_out.shape[0];
     int fused_cols = dec_out.shape[1];
     int num_atns = NUM_ATNS;
@@ -722,7 +633,7 @@ __global__ void sample_logits(
             float log_std = safe_continuous_logstd(logstd_data, h);
             float std = expf(log_std);
             float action = finite_or_clamp(
-                greedy ? mean : mean + std * curand_normal(&state), -1.0e6f, 1.0e6f);
+                mean + std * curand_normal(&state), -1.0e6f, 1.0e6f);
             // Preserve reduced-precision continuous semantics for logprob.
             precision_t stored_p = from_float(action);
             float stored = to_float(stored_p);
@@ -741,20 +652,21 @@ __global__ void sample_logits(
             float cache[PPO_MAX_HEAD_A];
             float logsumexp = ppo_discrete_logsumexp(
                 logits, logits_base, logits_offset, A, action_mask, mask_base, cache);
-            float rand_val = greedy ? 0.0f : curand_uniform(&state);
+#ifdef PUFFER_NETHACK
+            float inv_K = 0.0f;
+            float eps = h == 0 ? nethack_verb_eps_load(
+                action_mask + mask_base + logits_offset, A, &inv_K) : 0.0f;
+#endif
+            float rand_val = curand_uniform(&state);
             float cumsum = 0.0f;
             int sampled = A - 1;
-            if (greedy) {
-                float best = -INFINITY;
-                for (int a = 0; a < A; a++) {
-                    if (to_float(action_mask[mask_base + logits_offset + a]) != 0.0f
-                            && cache[a] > best) {
-                        best = cache[a];
-                        sampled = a;
-                    }
-                }
-            }
-            for (int a = 0; !greedy && a < A; a++) {
+            for (int a = 0; a < A; a++) {
+#ifdef PUFFER_NETHACK
+                if (eps > 0.0f) {
+                    cumsum += nethack_verb_eps_mix(expf(cache[a] - logsumexp),
+                        action_mask[mask_base + logits_offset + a], eps, inv_K);
+                } else
+#endif
                 {
                     cumsum += expf(cache[a] - logsumexp);
                 }
@@ -779,12 +691,25 @@ __global__ void sample_logits(
             float action = (float)sampled;
             actions[aidx] = action;
             env_actions[aidx] = action;
+#ifdef PUFFER_NETHACK
+            int verb = (int)actions[idx * num_atns];
+            int used = nethack_head_used(verb, h);
+            if (used) {
+                if (eps > 0.0f) {
+                    total_log_prob += logf((1.0f - eps)
+                        * expf(cache[sampled] - logsumexp) + eps * inv_K);
+                } else {
+                    total_log_prob += cache[sampled] - logsumexp;
+                }
+            }
+#else
             total_log_prob += cache[sampled] - logsumexp;
+#endif
             logits_offset += A;
         }
     }
 
-    logprobs[idx] = logprob_from_float(total_log_prob);
+    logprobs[idx] = from_float(total_log_prob);
     value_out[idx] = logits[logits_base + fused_cols - 1];
     rng_states[idx] = state;
 }
@@ -867,24 +792,6 @@ Float puf_slice(Float p, int t, int start, int count) {
     };
 }
 
-__global__ void pack_action_mask(unsigned char* bits, const precision_t* mask,
-        int rows, int width) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int stride = (width + 7) / 8;
-    if (idx >= rows * stride) {
-        return;
-    }
-    int row = idx / stride;
-    int start = idx % stride * 8;
-    unsigned char byte = 0;
-    for (int bit = 0; bit < 8 && start + bit < width; bit++) {
-        float value = to_float(mask[row * width + start + bit]);
-        assert(value == 0 || value == 1);
-        byte |= (value != 0) << bit;
-    }
-    bits[idx] = byte;
-}
-
 static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
@@ -896,7 +803,6 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
     }
     EnvBuf* env = &pufferl->env;
     VecEnv* vec = pufferl->vec;
-    Env* sampling_envs = vec->envs;
     int block_size = hypers->total_agents / hypers->num_buffers;
     int start = buf * block_size;
     int* layout = vec->policy_layout;
@@ -922,14 +828,9 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         term_dst.data, env->terminals.data + start, block_size);
 
     // Mask always allocated (env-written or synthetic all-ones). Continuous ignores it in sample.
-    int mask_size = env->action_mask.shape[1];
+    int mask_size = rollouts.action_mask.shape[2];
     int mask_stride = mask_size;
-#if PUF_PACKED_MASK
-    Prec mask_slice = {.data = pufferl->sampling_mask.data + (long)start * mask_size,
-        .shape = {block_size, mask_size}};
-#else
     Prec mask_slice = puf_slice(rollouts.action_mask, t, start, block_size);
-#endif
     cast<<<grid_size(block_size * mask_size), BLOCK_SIZE, 0, stream>>>(
         mask_slice.data,
         env->action_mask.data + (long)start * mask_size,
@@ -937,7 +838,6 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
 
     // Per-policy forward: layout[b]..layout[b+1) within each buffer chunk.
     long act_cols = env->actions.shape[1];
-    bool batch_sampling = pufferl->sampling_logits.data != NULL;
     for (int b = 0; b < pufferl->num_policies; b++) {
         int off = layout[b];
         int n = layout[b + 1] - off;
@@ -946,18 +846,17 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         }
 
         Policy* pol = &pufferl->policies[b];
-        Learner* ln = &pufferl->learners[b];
-        Weights* w = (!pol->frozen && hypers->async) ? &ln->actor_weights : &pol->weights;
+        Weights* w = (!pol->frozen && hypers->async)
+            ? &pufferl->actor_weights : &pol->weights;
         Activations* acts = &pol->buf_acts[buf];
         Prec* st = &pol->buffer_states[buf];
 
         int sub = start + off;
         Prec obs_b  = puf_slice(rollouts.observations, t, sub, n);
         Float act_b = puf_slice(rollouts.actions,      t, sub, n);
-        LogProb lp_b = puf_slice(rollouts.logprobs,    t, sub, n);
+        Prec lp_b   = puf_slice(rollouts.logprobs,     t, sub, n);
         Prec val_b  = puf_slice(rollouts.values,       t, sub, n);
-        Prec mask_b = {.data = mask_slice.data + (long)off * mask_size,
-            .shape = {n, mask_size}};
+        Prec mask_b = puf_slice(rollouts.action_mask,  t, sub, n);
 
         // Per-policy state is compact (n agents); local index 0..n-1.
         int state_n = (int)st->shape[0] * n * (int)st->shape[2];
@@ -965,20 +864,13 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             *st, env->terminals, 0, sub, n);
 
         // Carry path: snapshot trainable policy state into per-slot initial_states.
-        if (!pol->frozen && t == 0 && ln->initial_states.data != NULL) {
-            Prec slot_st = init_slot(ln->initial_states, graph_slot);
+        if (!pol->frozen && t == 0 && rollouts.initial_states.data != NULL) {
+            Prec slot_st = init_slot(rollouts.initial_states, graph_slot);
             snapshot_state<<<grid_size(state_n), BLOCK_SIZE, 0, stream>>>(
-                slot_st, *st, buf * n, n);
+                slot_st, *st, sub, n);
         }
 
         Prec dec = arch_forward(&pol->arch, *w, *acts, obs_b, *st, stream);
-
-        if (batch_sampling) {
-            cudaMemcpyAsync(pufferl->sampling_logits.data + (long)sub * dec.shape[1],
-                dec.data, n * dec.shape[1] * sizeof(precision_t),
-                cudaMemcpyDeviceToDevice, stream);
-            continue;
-        }
 
         Prec p_logstd = {};
         DecoderWeights* dw = (DecoderWeights*)w->decoder;
@@ -992,44 +884,8 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             act_b.data, env->actions.data + (long)sub * act_cols,
             lp_b.data, val_b.data,
             pufferl->rng_states[buf] + off,
-            mask_b.data, mask_stride, sampling_envs, sub, hypers->eval_greedy);
+            mask_b.data, mask_stride);
     }
-    if (batch_sampling && hypers->enemy_greedy < 0) {
-        int cols = pufferl->sampling_logits.shape[1];
-        Prec dec = {.data = pufferl->sampling_logits.data + (long)start * cols,
-            .shape = {block_size, cols}};
-        Float actions = puf_slice(rollouts.actions, t, start, block_size);
-        LogProb logprobs = puf_slice(rollouts.logprobs, t, start, block_size);
-        Prec values = puf_slice(rollouts.values, t, start, block_size);
-        sample_logits<<<grid_size(block_size), BLOCK_SIZE, 0, stream>>>(
-            dec, {}, pufferl->act_sizes, actions.data,
-            env->actions.data + (long)start * act_cols, logprobs.data, values.data,
-            pufferl->rng_states[buf], mask_slice.data, mask_stride, sampling_envs, start,
-            hypers->eval_greedy);
-    } else if (batch_sampling) {
-        // Match with base.enemy_greedy set: sample each policy's rows with its own mode (policy 0 = learner seat,
-        // eval_greedy; the rest = enemy, enemy_greedy). Same rows, RNG slots and buffers as the single call above.
-        int cols = pufferl->sampling_logits.shape[1];
-        for (int b = 0; b < pufferl->num_policies; b++) {
-            int off = layout[b], n = layout[b + 1] - off;
-            if (n == 0) continue;
-            Prec dec = {.data = pufferl->sampling_logits.data + (long)(start + off) * cols, .shape = {n, cols}};
-            Float actions = puf_slice(rollouts.actions, t, start + off, n);
-            LogProb logprobs = puf_slice(rollouts.logprobs, t, start + off, n);
-            Prec values = puf_slice(rollouts.values, t, start + off, n);
-            sample_logits<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
-                dec, {}, pufferl->act_sizes, actions.data,
-                env->actions.data + (long)(start + off) * act_cols, logprobs.data, values.data,
-                pufferl->rng_states[buf] + off, mask_slice.data + (long)off * mask_size, mask_stride, sampling_envs,
-                start + off, b == 0 ? hypers->eval_greedy : hypers->enemy_greedy != 0);
-        }
-    }
-#if PUF_PACKED_MASK
-    int packed = rollouts.action_mask.shape[2];
-    pack_action_mask<<<grid_size(block_size * packed), BLOCK_SIZE, 0, stream>>>(
-        rollouts.action_mask.data + ((long)t * hypers->total_agents + start) * packed,
-        mask_slice.data, block_size, mask_size);
-#endif
 }
 
 void pufferl_forward(PuffeRL* pufferl, int buf, int t, cudaStream_t stream) {
@@ -1136,10 +992,6 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         cudaMemset(vec->log_scratch, 0, sizeof(Log));
         vec->policy_layout[0] = 0;
         vec->policy_layout[1] = vec->agents_per_buf;
-        assert(!p->league && "base.league needs a CPU-stepped env");
-#ifdef PUF_GPU_SETUP
-        puf_gpu_setup(vec->envs, vk, vec->policy_layout, p->env.action_mask.data);
-#endif
         return;
     }
     int total_agents = vec->total_agents;
@@ -1206,60 +1058,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         if (vec->num_policies > 1 && frozen_pct > 0.0f) {
             frozen_start = env_count - (int)(frozen_pct * env_count);
         }
-        // League: the trainer seats each game; envs keep seeing 0 = learner, k = frozen bank k.
-        // A learner's weight splits evenly over its opponents and a pair gets its share of the
-        // buffer's games (largest remainder). Seat 0 is always the lower index, a learner: envs
-        // score games from seat 0 (hist_score) and swap colors themselves.
-        int (*seats)[2] = NULL;
-        if (p->league) {
-            seats = (int (*)[2])calloc(env_count, sizeof(*seats));
-            Member* m = p->league;
-            int n = p->league_size;
-            float share[LEAGUE_MAX][LEAGUE_MAX] = {{0}}, total = 0;
-            for (int a = 0; a < p->num_learners; a++) {
-                int count = __builtin_popcount(m[a].opponents);
-                for (int o = 0; o < n; o++) {
-                    if (m[a].opponents >> o & 1) {
-                        share[a < o ? a : o][a < o ? o : a] += m[a].weight / count;
-                        total += m[a].weight / count;
-                    }
-                }
-            }
-            int games[LEAGUE_MAX][LEAGUE_MAX] = {{0}}, used = 0;
-            for (int a = 0; a < n; a++) {
-                for (int b = a; b < n; b++) {
-                    float quota = share[a][b] * env_count / total;
-                    games[a][b] = (int)quota;
-                    share[a][b] = quota > 0 ? quota - games[a][b] : -2;  // unpaired: no games
-                    used += games[a][b];
-                }
-            }
-            for (; used < env_count; used++) {
-                int best = 0;
-                for (int i = 1; i < n * n; i++) {
-                    if (share[i / n][i % n] > share[best / n][best % n]) {
-                        best = i;
-                    }
-                }
-                games[best / n][best % n]++;
-                share[best / n][best % n] = -1;
-            }
-            int e = 0;
-            for (int a = 0; a < n; a++) {
-                for (int b = a; b < n; b++) {
-                    for (int g = 0; g < games[a][b]; g++, e++) {
-                        seats[e][0] = a;
-                        seats[e][1] = b;
-                    }
-                }
-            }
-        }
         int* counts = (int*)calloc(vec->num_policies, sizeof(int));
         for (int e = 0; e < env_count; e++) {
             Env* eptr = &vec->envs[env_start + e];
-            assert((!seats || eptr->num_agents == 2) && "league envs need two seats");
             for (int s = 0; s < eptr->num_agents; s++) {
-                int policy = seats ? seats[e][s] : e < frozen_start ? 0 : eptr->agents[s].policy;
+                int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
                 assert(policy >= 0 && policy < vec->num_policies);
                 counts[policy]++;
             }
@@ -1284,15 +1087,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             Env* eptr = &vec->envs[env_start + e];
             int tag = 0;
             for (int s = 0; s < eptr->num_agents; s++) {
-                int policy = seats ? seats[e][s] : e < frozen_start ? 0 : eptr->agents[s].policy;
-                int phys = cursors[policy]++;
-                if (seats) {
-                    policy = policy < p->num_learners ? 0 : policy - p->num_learners + 1;
-                    eptr->agents[s].policy = policy;
-                }
+                int policy = e < frozen_start ? 0 : eptr->agents[s].policy;
                 if (policy > tag) {
                     tag = policy;
                 }
+                int phys = cursors[policy]++;
                 Agent* a = &eptr->agents[s];
                 a->observations = vec->observations + (size_t)phys * OBS_SIZE;
                 a->actions = vec->actions + (size_t)phys * NUM_ATNS;
@@ -1305,7 +1104,6 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         }
         free(cursors);
         free(counts);
-        free(seats);
     }
 }
 
@@ -1337,98 +1135,29 @@ typedef struct {
     int buf;
 } VecThreadArg;
 
-static void vec_rollout(PuffeRL* pufferl, int buf, cudaEvent_t* ev) {
-    VecEnv* vec = pufferl->vec;
-    int horizon = pufferl->hypers.horizon;
-    int apb = vec->agents_per_buf;
-    int agent_start = buf * apb;
-    int env_start = vec->env_starts[buf];
-    int env_count = vec->env_counts[buf];
-    Env* envs = vec->envs;
-    cudaStream_t stream = pufferl->streams[buf];
-    float* my_accum = &vec->accum[buf * NUM_PROF];
-    struct timespec t0, t1;
-    float ms = 0.0f;
-    int h2d_pending = 0;
-    for (int t = 0; t < horizon; t++) {
-        cudaEventRecord(ev[MODEL_START], stream);
-        pufferl_forward(pufferl, buf, t, stream);
-        cudaEventRecord(ev[MODEL_END], stream);
-        cudaMemcpyAsync(
-            &vec->actions[agent_start * NUM_ATNS],
-            &pufferl->env.actions.data[agent_start * NUM_ATNS],
-            apb * NUM_ATNS * sizeof(float),
-            cudaMemcpyDeviceToHost, stream);
-#ifdef PUF_CPU_STEP_VALUES
-        // The values pufferl_forward_step just wrote for this step's rows (same rollout view and slice).
-        RolloutBuf view = pufferl->hypers.async ? rollout_time_view(&pufferl->rollouts,
-            pufferl->write_slot * horizon, horizon) : pufferl->rollouts;
-        cudaMemcpyAsync(&vec->step_values_raw[agent_start],
-            puf_slice(view.values, t, agent_start, apb).data,
-            apb * sizeof(precision_t), cudaMemcpyDeviceToHost, stream);
-#endif
-        cudaEventRecord(ev[COPY_END], stream);
-        cudaStreamSynchronize(stream);
-        cudaEventElapsedTime(&ms, ev[MODEL_START], ev[MODEL_END]);
-        my_accum[PROF_MODEL] += ms;
-        cudaEventElapsedTime(&ms, ev[MODEL_END], ev[COPY_END]);
-        my_accum[PROF_COPY] += ms;
-        if (h2d_pending) {
-            cudaEventElapsedTime(&ms, ev[H2D_START], ev[H2D_END]);
-            my_accum[PROF_COPY] += ms;
-            h2d_pending = 0;
-        }
-#ifdef PUF_CPU_STEP_VALUES
-        for (int i = agent_start; i < agent_start + apb; i++) {
-            if (sizeof(precision_t) == sizeof(float)) {
-                memcpy(&vec->step_values[i], &vec->step_values_raw[i], sizeof(precision_t));
-            } else {
-                uint16_t raw;
-                memcpy(&raw, &vec->step_values_raw[i], sizeof(raw));
-                vec->step_values[i] = bf16_to_f32(raw);
-            }
-        }
-        PUF_CPU_STEP_VALUES(envs + env_start, env_count, vec->step_values, vec->rewards);
-#endif
-        memset(&vec->rewards[agent_start], 0, apb * sizeof(float));
-        memset(&vec->terminals[agent_start], 0, apb * sizeof(float));
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        #pragma omp parallel for schedule(static) num_threads(vec->num_workers) if(!vec->main_thread)
-        for (int i = env_start; i < env_start + env_count; i++) {
-            puf_step(&envs[i]);
-        }
-#ifdef PUF_CPU_POST_STEP
-        PUF_CPU_POST_STEP(envs + env_start, env_count);
-#endif
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        my_accum[PROF_ENV] += (t1.tv_sec - t0.tv_sec) * 1000.0f
-            + (t1.tv_nsec - t0.tv_nsec) / 1e6f;
-        cudaEventRecord(ev[H2D_START], stream);
-        cpu_upload(pufferl, agent_start, apb, stream);
-        cudaEventRecord(ev[H2D_END], stream);
-        h2d_pending = 1;
-    }
-    cudaStreamSynchronize(stream);
-    if (h2d_pending) {
-        cudaEventElapsedTime(&ms, ev[H2D_START], ev[H2D_END]);
-        my_accum[PROF_COPY] += ms;
-    }
-}
-
 static void* vec_thread_main(void* arg) {
     VecThreadArg* a = (VecThreadArg*)arg;
     PuffeRL* pufferl = a->pufferl;
     VecEnv* vec = pufferl->vec;
     int buf = a->buf;
     int* state = &vec->worker_state[buf];
+    int horizon = pufferl->hypers.horizon;
     cudaSetDevice(pufferl->hypers.gpu_id);
-    // cuBLAS handles are per stream (upstream #693): register this rollout stream.
-    cublas_init_stream(pufferl->streams[buf]);
+    int apb = vec->agents_per_buf;
+    int agent_start = buf * apb;
+    int env_start = vec->env_starts[buf];
+    int env_count = vec->env_counts[buf];
+    Env* envs = vec->envs;
+    cudaStream_t stream = pufferl->streams[buf];
+    cublas_init_stream(stream);
     cudaEvent_t ev[NUM_EV];
     for (int i = 0; i < NUM_EV; i++) {
         cudaEventCreate(&ev[i]);
     }
     __atomic_store_n(state, BUF_WAITING, __ATOMIC_SEQ_CST);
+    float* my_accum = &vec->accum[buf * NUM_PROF];
+    struct timespec t0, t1;
+    float ms = 0.0f;
     while (true) {
         while (__atomic_load_n(state, __ATOMIC_SEQ_CST) != BUF_RUNNING) {
             if (__atomic_load_n(&vec->shutdown, __ATOMIC_SEQ_CST)) {
@@ -1444,7 +1173,69 @@ static void* vec_thread_main(void* arg) {
             }
             return NULL;
         }
-        vec_rollout(pufferl, buf, ev);
+        int h2d_pending = 0;
+        for (int t = 0; t < horizon; t++) {
+            cudaEventRecord(ev[MODEL_START], stream);
+            pufferl_forward(pufferl, buf, t, stream);
+            cudaEventRecord(ev[MODEL_END], stream);
+            cudaMemcpyAsync(
+                &vec->actions[agent_start * NUM_ATNS],
+                &pufferl->env.actions.data[agent_start * NUM_ATNS],
+                apb * NUM_ATNS * sizeof(float),
+                cudaMemcpyDeviceToHost, stream);
+#ifdef PUF_CPU_STEP_VALUES
+            RolloutBuf view = pufferl->hypers.async ? rollout_time_view(&pufferl->rollouts,
+                pufferl->write_slot * horizon, horizon) : pufferl->rollouts;
+            cudaMemcpyAsync(&vec->step_values_raw[agent_start],
+                puf_slice(view.values, t, agent_start, apb).data,
+                apb * sizeof(precision_t), cudaMemcpyDeviceToHost, stream);
+#endif
+            cudaEventRecord(ev[COPY_END], stream);
+            cudaStreamSynchronize(stream);
+            cudaEventElapsedTime(&ms, ev[MODEL_START], ev[MODEL_END]);
+            my_accum[PROF_MODEL] += ms;
+            cudaEventElapsedTime(&ms, ev[MODEL_END], ev[COPY_END]);
+            my_accum[PROF_COPY] += ms;
+            if (h2d_pending) {
+                cudaEventElapsedTime(&ms, ev[H2D_START], ev[H2D_END]);
+                my_accum[PROF_COPY] += ms;
+                h2d_pending = 0;
+            }
+#ifdef PUF_CPU_STEP_VALUES
+            for (int i = agent_start; i < agent_start + apb; i++) {
+                if (sizeof(precision_t) == sizeof(float)) {
+                    memcpy(&vec->step_values[i], &vec->step_values_raw[i], sizeof(precision_t));
+                } else {
+                    uint16_t raw;
+                    memcpy(&raw, &vec->step_values_raw[i], sizeof(raw));
+                    vec->step_values[i] = bf16_to_f32(raw);
+                }
+            }
+            PUF_CPU_STEP_VALUES(envs + env_start, env_count, vec->step_values, vec->rewards);
+#endif
+            memset(&vec->rewards[agent_start], 0, apb * sizeof(float));
+            memset(&vec->terminals[agent_start], 0, apb * sizeof(float));
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
+            for (int i = env_start; i < env_start + env_count; i++) {
+                puf_step(&envs[i]);
+            }
+#ifdef PUF_CPU_POST_STEP
+            PUF_CPU_POST_STEP(envs + env_start, env_count);
+#endif
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            my_accum[PROF_ENV] += (t1.tv_sec - t0.tv_sec) * 1000.0f
+                + (t1.tv_nsec - t0.tv_nsec) / 1e6f;
+            cudaEventRecord(ev[H2D_START], stream);
+            cpu_upload(pufferl, agent_start, apb, stream);
+            cudaEventRecord(ev[H2D_END], stream);
+            h2d_pending = 1;
+        }
+        cudaStreamSynchronize(stream);
+        if (h2d_pending) {
+            cudaEventElapsedTime(&ms, ev[H2D_START], ev[H2D_END]);
+            my_accum[PROF_COPY] += ms;
+        }
         __atomic_store_n(state, BUF_WAITING, __ATOMIC_SEQ_CST);
     }
 }
@@ -1455,7 +1246,7 @@ static void env_restart(PuffeRL* p) {
     if (PUF_BACKEND == PUF_GPU) {
         puf_reset(vec->envs);
     } else {
-        #pragma omp parallel for schedule(static) num_threads(vec->num_workers) if(!vec->main_thread)
+        #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
         for (int i = 0; i < vec->size; i++) {
             puf_reset(&vec->envs[i]);
         }
@@ -1479,16 +1270,12 @@ static void env_start(PuffeRL* p) {
         env_restart(p);
         return;
     }
-    vec->accum = (float*)calloc(1, vec->buffers * NUM_PROF * sizeof(float));
-    env_restart(p);
-    if (vec->main_thread) {
-        assert(vec->buffers == 1 && vec->size == 1);
-        return;
-    }
     vec->worker_state = (int*)calloc(1, vec->buffers * sizeof(int));
     vec->threads = (pthread_t*)calloc(1, vec->buffers * sizeof(pthread_t));
     VecThreadArg* args = (VecThreadArg*)calloc(1,
         vec->buffers * sizeof(VecThreadArg));
+    vec->accum = (float*)calloc(1, vec->buffers * NUM_PROF * sizeof(float));
+    env_restart(p);
     for (int i = 0; i < vec->buffers; i++) {
         args[i].pufferl = p;
         args[i].buf = i;
@@ -1545,11 +1332,6 @@ static void rollout_start(PuffeRL* p) {
         }
         return;
     }
-    if (p->vec->main_thread) {
-        // The window, input polling, and all GL calls must share a thread.
-        vec_rollout(p, 0, p->profile.rollout_ev);
-        return;
-    }
     for (int buf = 0; buf < p->vec->buffers; buf++) {
         int* state = &p->vec->worker_state[buf];
         __atomic_store_n(state, BUF_RUNNING, __ATOMIC_SEQ_CST);
@@ -1583,11 +1365,9 @@ void rollout_finish(PuffeRL* p, double t0) {
         p->profile.accum[PROF_ROLLOUT] += model_ms + env_ms;
         return;
     }
-    if (!p->vec->main_thread) {
-        for (int buf = 0; buf < p->vec->buffers; buf++) {
-            int* state = &p->vec->worker_state[buf];
-            while (__atomic_load_n(state, __ATOMIC_SEQ_CST) != BUF_WAITING) {}
-        }
+    for (int buf = 0; buf < p->vec->buffers; buf++) {
+        int* state = &p->vec->worker_state[buf];
+        while (__atomic_load_n(state, __ATOMIC_SEQ_CST) != BUF_WAITING) {}
     }
     float sec = (float)(wall_clock() - t0);
     p->profile.accum[PROF_ROLLOUT] += sec * 1000.0f;
@@ -1611,10 +1391,8 @@ static void env_close(VecEnv* vec) {
         return;
     }
     __atomic_store_n(&vec->shutdown, 1, __ATOMIC_SEQ_CST);
-    if (!vec->main_thread) {
-        for (int i = 0; i < vec->buffers; i++) {
-            pthread_join(vec->threads[i], NULL);
-        }
+    for (int i = 0; i < vec->buffers; i++) {
+        pthread_join(vec->threads[i], NULL);
     }
     for (int i = 0; i < vec->size; i++) {
         puf_close(&vec->envs[i]);
@@ -1668,10 +1446,10 @@ static Float slice_rows(Float p, int off, int n) {
     return out;
 }
 
-// Gather each buffer's primary-policy prefix and transpose (A, B, C) → (B, A, C).
+// Transpose (A, B, C) → (B, A, C). Sequential, coalesced on dest rows.
 // Two types: actions are float32 (large discrete IDs); everything else is Prec.
 __global__ void transpose_102(precision_t* dst, const precision_t* src,
-        int A, int B, int C, int primary, int stride) {
+        int A, int B, int C) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = A * B * C;
     if (idx >= total) {
@@ -1681,17 +1459,11 @@ __global__ void transpose_102(precision_t* dst, const precision_t* src,
     int rem = idx % (B * C);
     int b = rem / C;
     int c = rem % C;
-    int source = idx;
-    if (primary != stride) {
-        int row = b / primary * stride + b % primary;
-        source = (a * (B / primary * stride) + row) * C + c;
-    }
-    dst[b * A * C + a * C + c] = src[source];
+    dst[b * A * C + a * C + c] = src[idx];
 }
 
 #if !defined(PRECISION_FLOAT)
-__global__ void transpose_102(float* dst, const float* src,
-        int A, int B, int C, int primary, int stride) {
+__global__ void transpose_102(float* dst, const float* src, int A, int B, int C) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = A * B * C;
     if (idx >= total) {
@@ -1701,37 +1473,9 @@ __global__ void transpose_102(float* dst, const float* src,
     int rem = idx % (B * C);
     int b = rem / C;
     int c = rem % C;
-    int source = idx;
-    if (primary != stride) {
-        int row = b / primary * stride + b % primary;
-        source = (a * (B / primary * stride) + row) * C + c;
-    }
-    dst[b * A * C + a * C + c] = src[source];
+    dst[b * A * C + a * C + c] = src[idx];
 }
 #endif
-
-__global__ void transpose_102(unsigned char* dst, const unsigned char* src,
-        int A, int B, int C, int primary, int stride) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= A * B * C) {
-        return;
-    }
-    int a = idx / (B * C);
-    int b = idx / C % B;
-    int c = idx % C;
-    int row = b / primary * stride + b % primary;
-    dst[(b * A + a) * C + c] = src[(a * (B / primary * stride) + row) * C + c];
-}
-
-__global__ void unpack_action_mask(precision_t* mask, const unsigned char* bits,
-        int rows, int width) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < rows * width) {
-        int row = idx / width;
-        int col = idx % width;
-        mask[idx] = from_float((bits[row * ((width + 7) / 8) + col / 8] >> (col % 8)) & 1);
-    }
-}
 
 // Cosine decay base → min over t in [0, T). Double for t/T (float loses
 // precision past 2^24). Caller passes epoch and total train epochs.
@@ -1755,122 +1499,86 @@ __global__ void puf_stamp(unsigned long long* dst) {
     *dst = t;
 }
 
-__global__ void magnet_ema(float* magnet, const float* policy, float tau, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        magnet[i] = (1.0f - tau) * magnet[i] + tau * policy[i];
-    }
-}
+#include "rnd.cu"
 
-#include "icm.cu"
-
-static void train_epoch_gpu(PuffeRL* pufferl, int l, RolloutBuf src, int slot,
+static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         cudaStream_t stream) {
-    Learner* ln = &pufferl->learners[l];
-    Hypers* hypers = &ln->hypers;
-    RolloutBuf* rollouts = &ln->train_rollouts;
-    unsigned long long* st = pufferl->profile.stamps + (l * 2 + slot) * NUM_TE;
+    Hypers* hypers = &pufferl->hypers;
+    RolloutBuf* rollouts = &pufferl->train_rollouts;
+    unsigned long long* st = pufferl->profile.stamps + slot * NUM_TE;
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_S);
 
     int T = src.observations.shape[0];
-    int B = rollouts->observations.shape[0];  // learner rows + zero-weight pad rows
-    int off = pufferl->vec->policy_layout[l];
-    int primary_rows = pufferl->vec->policy_layout[l + 1] - off;
-    int rows = ln->rows;
-    int stride = pufferl->vec->agents_per_buf;
+    int B = src.observations.shape[1];
     int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
     int mask_c = src.action_mask.shape[2];
-    // Source pointers start at this learner's first row; its rows repeat every stride.
-    transpose_102<<<grid_size(T * rows * obs_size), BLOCK_SIZE, 0, stream>>>(
-        rollouts->observations.data, src.observations.data + (long)off * obs_size,
-        T, rows, obs_size, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows * num_atns), BLOCK_SIZE, 0, stream>>>(
-        rollouts->actions.data, src.actions.data + (long)off * num_atns,
-        T, rows, num_atns, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows), BLOCK_SIZE, 0, stream>>>(
-        rollouts->logprobs.data, src.logprobs.data + off, T, rows, 1, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows), BLOCK_SIZE, 0, stream>>>(
-        rollouts->rewards.data, src.rewards.data + off, T, rows, 1, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows), BLOCK_SIZE, 0, stream>>>(
-        rollouts->terminals.data, src.terminals.data + off, T, rows, 1, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows), BLOCK_SIZE, 0, stream>>>(
-        rollouts->values.data, src.values.data + off, T, rows, 1, primary_rows, stride);
-    transpose_102<<<grid_size(T * rows * mask_c), BLOCK_SIZE, 0, stream>>>(
-        rollouts->action_mask.data, src.action_mask.data + (long)off * mask_c,
-        T, rows, mask_c, primary_rows, stride);
+    transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
+        rollouts->observations.data, src.observations.data, T, B, obs_size);
+    transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
+        rollouts->actions.data, src.actions.data, T, B, num_atns);
+    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+        rollouts->logprobs.data, src.logprobs.data, T, B, 1);
+    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+        rollouts->rewards.data, src.rewards.data, T, B, 1);
+    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+        rollouts->terminals.data, src.terminals.data, T, B, 1);
+    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+        rollouts->values.data, src.values.data, T, B, 1);
+    transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
+        rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
 
-    if (hypers->reward_clip > 0) {
+    if (hypers->reward_clip > 0.0f) {
         clamp_precision_kernel<<<grid_size(
             numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
             rollouts->rewards.data, -hypers->reward_clip, hypers->reward_clip,
             numel(rollouts->rewards.shape));
     }
-    if (ln->icm) {  // train.icm: this rollout's intrinsic rewards (into ln->icm->rewards_int), then the module trains
-        icm_train_epoch(ln->icm, rollouts, rows, slot, stream);
+    if (pufferl->rnd) {
+        rnd_train_epoch(pufferl->rnd, rollouts, B, slot, stream);
     }
 
-    if (hypers->reset_every_horizon || ln->initial_states.data == NULL) {
-        cudaMemsetAsync(ln->train_state.data, 0,
-            numel(ln->train_state.shape) * sizeof(precision_t), stream);
+    if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
+        cudaMemsetAsync(pufferl->train_state.data, 0,
+            numel(pufferl->train_state.shape) * sizeof(precision_t), stream);
     } else {
-        Prec slot_st = init_slot(ln->initial_states, slot);
-        cudaMemcpyAsync(ln->train_state.data, slot_st.data,
-            numel(ln->train_state.shape) * sizeof(precision_t),
+        Prec slot_st = init_slot(src.initial_states, slot);
+        cudaMemcpyAsync(pufferl->train_state.data, slot_st.data,
+            numel(pufferl->train_state.shape) * sizeof(precision_t),
             cudaMemcpyDeviceToDevice, stream);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
 
-    int batch_size = B * hypers->horizon;
+    int batch_size = hypers->total_agents * hypers->horizon;
     int mb_segs = hypers->minibatch_size / hypers->horizon;
-    assert(mb_segs > 0 && B % mb_segs == 0 &&
-        "minibatch sequences must divide the padded learner rows");
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
     int n_rows = (int)rollouts->observations.shape[0];
-    int Nmb = (int)ln->train_buf.mb_advantages.shape[0];
-    int Tmb = (int)ln->train_buf.mb_advantages.shape[1];
+    int Nmb = (int)pufferl->train_buf.mb_advantages.shape[0];
+    int Tmb = (int)pufferl->train_buf.mb_advantages.shape[1];
     constexpr int ADV_THREADS = 64;
     int adv_grid = (Nmb + ADV_THREADS - 1) / ADV_THREADS;
-    Policy* primary = &pufferl->policies[l];
+    Policy* primary = &pufferl->policies[0];
     for (int mb = 0; mb < total_minibatches; ++mb) {
         int dest_off = (mb * mb_segs) % n_rows;
-        int pad = dest_off + mb_segs > rows ? dest_off + mb_segs - rows : 0;
-        TrainGraph graph = ln->train_buf;
+        TrainGraph graph = pufferl->train_buf;
         graph.mb_obs = slice_rows(rollouts->observations, dest_off, Nmb);
         graph.mb_actions = slice_rows(rollouts->actions, dest_off, Nmb);
         graph.mb_logprobs = slice_rows(rollouts->logprobs, dest_off, Nmb);
         graph.mb_terminals = slice_rows(rollouts->terminals, dest_off, Nmb);
         graph.mb_rewards = slice_rows(rollouts->rewards, dest_off, Nmb);
         graph.mb_values = slice_rows(rollouts->values, dest_off, Nmb);
-#if PUF_PACKED_MASK
-        graph.mb_action_mask = ln->minibatch_mask;
-        int width = graph.mb_action_mask.shape[2];
-        unpack_action_mask<<<grid_size(Nmb * Tmb * width), BLOCK_SIZE, 0, stream>>>(
-            graph.mb_action_mask.data, rollouts->action_mask.data + (long)dest_off * Tmb * mask_c,
-            Nmb * Tmb, width);
-#else
         graph.mb_action_mask = slice_rows(rollouts->action_mask, dest_off, Nmb);
-#endif
-        graph.mb_state = ln->train_state;
+        graph.mb_state = pufferl->train_state;
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
         if (dw_train->continuous) {
             p_logstd = dw_train->logstd;
         }
-        // Magnet first: it shares the learner's segment-start states, and its
-        // writes to mb_imp/mb_gae_v/grad_values are overwritten just below.
-        if (hypers->magnet_coef > 0) {
-            arch_forward_train(&ln->magnet.arch, ln->magnet.weights,
-                ln->magnet_activs, graph.mb_obs, graph.mb_state,
-                graph.mb_terminals, dest_off, graph, p_logstd, pufferl->act_sizes,
-                ln->ppo_bufs.magnet_logp.data, ln->ppo_bufs.grad_values.data,
-                stream);
-        }
         Prec dec = arch_forward_train(&primary->arch, primary->weights,
-            ln->train_activs, graph.mb_obs, graph.mb_state,
+            pufferl->train_activs, graph.mb_obs, graph.mb_state,
             graph.mb_terminals, dest_off, graph, p_logstd,
-            pufferl->act_sizes, ln->ppo_bufs.grad_logits.data,
-            ln->ppo_bufs.grad_values.data, stream);
+            pufferl->act_sizes, pufferl->ppo_bufs.grad_logits.data,
+            pufferl->ppo_bufs.grad_values.data, stream);
         puff_advantage<<<adv_grid, ADV_THREADS, 0, stream>>>(
             graph.mb_gae_v.data, graph.mb_rewards.data,
             graph.mb_terminals.data,
@@ -1879,130 +1587,120 @@ static void train_epoch_gpu(PuffeRL* pufferl, int l, RolloutBuf src, int slot,
             hypers->gamma, hypers->gae_lambda,
             hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb);
         graph.mb_returns = graph.mb_gae_v;
-        if (ln->icm) {  // train.icm: the intrinsic value head's GAE, added to the advantages
-            icm_value_advantage(ln->icm, ((DecoderActivations*)ln->train_activs.decoder)->saved_input.data,
-                graph.mb_terminals.data, hypers->vtrace ? graph.mb_imp.data : NULL, graph.mb_advantages.data,
-                dest_off, Nmb, Tmb, pad, hypers->vtrace_rho_clip, hypers->vtrace_c_clip, stream);
+        if (pufferl->rnd) {
+            rnd_value_advantage(pufferl->rnd,
+                ((DecoderActivations*)pufferl->train_activs.decoder)->saved_input.data,
+                graph.mb_terminals.data, hypers->vtrace ? graph.mb_imp.data : NULL,
+                graph.mb_advantages.data, dest_off, Nmb, Tmb,
+                hypers->vtrace_rho_clip, hypers->vtrace_c_clip, stream);
         }
 
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
-            pufferl->act_sizes, ln->losses,
+            pufferl->act_sizes, pufferl->losses,
             hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
-            ln->ppo_bufs.ent_coef,
-            ln->ppo_bufs, pufferl->is_continuous, pad, stream);
+            pufferl->ppo_bufs.ent_coef,
+            pufferl->ppo_bufs, pufferl->is_continuous, stream);
 
-        Float grad_logits = ln->ppo_bufs.grad_logits;
-        Float grad_logstd = pufferl->is_continuous ? ln->ppo_bufs.grad_logstd : Float();
-        Float grad_values = ln->ppo_bufs.grad_values;
-        arch_backward(&primary->arch, primary->weights, ln->train_activs,
+        Float grad_logits = pufferl->ppo_bufs.grad_logits;
+        Float grad_logstd = pufferl->is_continuous
+            ? pufferl->ppo_bufs.grad_logstd : Float();
+        Float grad_values = pufferl->ppo_bufs.grad_values;
+        arch_backward(&primary->arch, primary->weights, pufferl->train_activs,
             grad_logits, grad_logstd, grad_values, stream,
-            ln->icm ? ln->icm->v_g : NULL, ln->icm ? ln->icm->vh_params : NULL);
+            pufferl->rnd ? pufferl->rnd->v_g : NULL,
+            pufferl->rnd ? pufferl->rnd->vh_params : NULL);
 
         if (pufferl->nccl_comm != NULL && hypers->world_size > 1) {
-            ncclAllReduce(ln->grad.data, ln->grad.data,
-                numel(ln->grad.shape), NCCL_PRECISION, ncclAvg,
+            ncclAllReduce(pufferl->grad.data, pufferl->grad.data,
+                numel(pufferl->grad.shape), NCCL_PRECISION, ncclAvg,
                 pufferl->nccl_comm, stream);
         }
-        muon_step(&ln->muon, primary->master_weights, ln->grad, hypers->max_grad_norm, stream);
-        if (ln->icm) {
-            icm_value_step(ln->icm, stream);
+        muon_step(&pufferl->muon, primary->master_weights,
+            pufferl->grad, hypers->max_grad_norm, stream);
+        if (pufferl->rnd) {
+            rnd_value_step(pufferl->rnd, stream);
         }
         if (USE_BF16) {
             int n = numel(primary->param.shape);
             cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
                 primary->param.data, primary->master_weights.data, n);
         }
-        // EMAgnet: one EMA step per full pass over the rollout (PPO epoch)
-        if (hypers->magnet_coef > 0 && (mb + 1) % (batch_size / hypers->minibatch_size) == 0) {
-            Policy* magnet = &ln->magnet;
-            int n = numel(magnet->master_weights.shape);
-            magnet_ema<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(magnet->master_weights.data,
-                primary->master_weights.data, hypers->magnet_tau, n);
-            if (USE_BF16) {
-                cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
-                    magnet->param.data, magnet->master_weights.data, n);
-            }
-        }
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_E);
 }
 
 void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
+    Hypers* hypers = &pufferl->hypers;
     RolloutBuf src = src_arg ? *src_arg : pufferl->rollouts;
     cudaStream_t train_stream = pufferl->train_stream;
-    int slot = pufferl->hypers.async ? pufferl->async_ready_slot : 0;
+
+    int batch_size = hypers->total_agents * hypers->horizon;
+    bool anneal_lr = hypers->anneal_lr;
     int current_epoch = pufferl->epoch;
-    profile_begin("train_forward_backward", pufferl->hypers.profile);
-    for (int l = 0; l < pufferl->num_learners; l++) {
-        Learner* ln = &pufferl->learners[l];
-        Hypers* hypers = &ln->hypers;
-        // Schedule over this rank's train epochs (same as outer loop), not global
-        // total_timesteps/batch — multi-GPU would otherwise only traverse 1/W of the
-        // cosine and never reach min_lr / min_ent.
-        int batch_size = hypers->total_agents * hypers->horizon;
-        int total_epochs = hypers->total_timesteps / hypers->world_size / batch_size;
-        if (hypers->anneal_lr) {
-            float lr_min = hypers->min_lr_ratio * hypers->lr;
-            float lr = cosine_annealing(hypers->lr, lr_min, current_epoch, total_epochs);
-            cudaMemcpy(ln->muon.lr, &lr, sizeof(float), cudaMemcpyHostToDevice);
-        }
+    Muon* muon = &pufferl->muon;
 
-        // Annealed entropy coefficient — same cosine shape as lr. With PG signal
-        // alive, the entropy bonus that kept early-training exploratory becomes
-        // load-bearing dead weight late in training; cosine-decay frees the policy
-        // to commit harder on what it has already learned.
-        float current_ent_coef = hypers->ent_coef;
-        if (hypers->anneal_ent_coef) {
-            float ent_min = hypers->min_ent_coef_ratio * hypers->ent_coef;
-            current_ent_coef = cosine_annealing(
-                hypers->ent_coef, ent_min, current_epoch, total_epochs);
-        }
-        // Host write + H2D stay outside the graph; device ptr is what kernels read.
-        cudaMemcpyAsync(ln->ppo_bufs.ent_coef, &current_ent_coef,
-            sizeof(float), cudaMemcpyHostToDevice, train_stream);
-        if (hypers->magnet_coef > 0) {
-            float magnet_coef = hypers->magnet_coef;
-            if (hypers->anneal_magnet_coef) {
-                magnet_coef = cosine_annealing(magnet_coef,
-                    hypers->min_magnet_coef_ratio * magnet_coef, current_epoch, total_epochs);
-            }
-            cudaMemcpyAsync(ln->ppo_bufs.magnet_coef, &magnet_coef,
-                sizeof(float), cudaMemcpyHostToDevice, train_stream);
-        }
-
-        if (hypers->cudagraphs && ln->train_cudagraph[slot] == NULL) {
-            double t_cap = wall_clock();
-            assert(cudaStreamBeginCapture(
-                train_stream, cudaStreamCaptureModeThreadLocal)
-                == cudaSuccess && "cudaStreamBeginCapture failed");
-            train_epoch_gpu(pufferl, l, src, slot, train_stream);
-            cudaGraph_t graph;
-            assert(cudaStreamEndCapture(train_stream, &graph)
-                == cudaSuccess && "cudaStreamEndCapture failed");
-            assert(cudaGraphInstantiate(
-                &ln->train_cudagraph[slot], graph, 0)
-                == cudaSuccess && "cudaGraphInstantiate failed");
-            cudaGraphDestroy(graph);
-            double dt = wall_clock() - t_cap;
-            pufferl->start_time += dt;
-            pufferl->last_log_time += dt;
-        }
-        if (hypers->cudagraphs) {
-            cudaGraphLaunch(ln->train_cudagraph[slot], train_stream);
-        } else {
-            train_epoch_gpu(pufferl, l, src, slot, train_stream);
-        }
+    // Schedule over this rank's train epochs (same as outer loop), not global
+    // total_timesteps/batch — multi-GPU would otherwise only traverse 1/W of the
+    // cosine and never reach min_lr / min_ent.
+    int total_epochs = hypers->total_timesteps / hypers->world_size / batch_size;
+    if (anneal_lr) {
+        float lr_min = hypers->min_lr_ratio * hypers->lr;
+        float lr = cosine_annealing(hypers->lr, lr_min, current_epoch, total_epochs);
+        cudaMemcpy(muon->lr, &lr, sizeof(float), cudaMemcpyHostToDevice);
     }
-    profile_end(pufferl->hypers.profile);
+
+    // Annealed entropy coefficient — same cosine shape as lr. With PG signal
+    // alive, the entropy bonus that kept early-training exploratory becomes
+    // load-bearing dead weight late in training; cosine-decay frees the policy
+    // to commit harder on what it has already learned.
+    float current_ent_coef = hypers->ent_coef;
+    if (hypers->anneal_ent_coef) {
+        float ent_min = hypers->min_ent_coef_ratio * hypers->ent_coef;
+        current_ent_coef = cosine_annealing(
+            hypers->ent_coef, ent_min, current_epoch, total_epochs);
+    }
+    // Host write + H2D stay outside the graph; device ptr is what kernels read.
+    cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
+        sizeof(float), cudaMemcpyHostToDevice, train_stream);
+
+    int slot = hypers->async ? pufferl->async_ready_slot : 0;
+    int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
+    bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
+    profile_begin("train_forward_backward", hypers->profile);
+    if (first) {
+        double t_cap = wall_clock();
+        assert(cudaStreamBeginCapture(
+            train_stream, cudaStreamCaptureModeThreadLocal)
+            == cudaSuccess && "cudaStreamBeginCapture failed");
+        train_epoch_gpu(pufferl, src, slot, train_stream);
+        cudaGraph_t graph;
+        assert(cudaStreamEndCapture(train_stream, &graph)
+            == cudaSuccess && "cudaStreamEndCapture failed");
+        assert(cudaGraphInstantiate(
+            &pufferl->train_cudagraph[slot], graph, 0)
+            == cudaSuccess && "cudaGraphInstantiate failed");
+        cudaGraphDestroy(graph);
+        double dt = wall_clock() - t_cap;
+        pufferl->start_time += dt;
+        pufferl->last_log_time += dt;
+    }
+    if (hypers->cudagraphs) {
+        cudaGraphLaunch(pufferl->train_cudagraph[slot], train_stream);
+    } else {
+        train_epoch_gpu(pufferl, src, slot, train_stream);
+    }
+    profile_end(hypers->profile);
 
     cudaStreamSynchronize(train_stream);
 
-    for (int l = 0; l < pufferl->num_learners; l++) {
+    if (total_minibatches > 0) {
         unsigned long long h[NUM_TE];
-        cudaMemcpy(h, pufferl->profile.stamps + (l * 2 + slot) * NUM_TE,
+        cudaMemcpy(h, pufferl->profile.stamps + slot * NUM_TE,
             sizeof(h), cudaMemcpyDeviceToHost);
-        pufferl->profile.accum[PROF_TRAIN_MISC] += (float)(h[TE_MID] - h[TE_S]) * 1e-6f;
-        pufferl->profile.accum[PROF_TRAIN_MODEL] += (float)(h[TE_E] - h[TE_MID]) * 1e-6f;
+        pufferl->profile.accum[PROF_TRAIN_MISC] +=
+            (float)(h[TE_MID] - h[TE_S]) * 1e-6f;
+        pufferl->profile.accum[PROF_TRAIN_MODEL] +=
+            (float)(h[TE_E] - h[TE_MID]) * 1e-6f;
     }
     pufferl->epoch += 1;
 }
@@ -2083,7 +1781,8 @@ const char* puf_checkpoint_path_key(Ini* ini, const char* key,
     return out;
 }
 
-void puf_save_weights(Float mw, const char* path) {
+void puf_save_weights(PuffeRL* p, const char* path) {
+    Float mw = p->policies[0].master_weights;
     int64_t nbytes = numel(mw.shape) * sizeof(float);
     char* buf = (char*)malloc(nbytes);
     cudaMemcpy(buf, mw.data, nbytes, cudaMemcpyDeviceToHost);
@@ -2103,15 +1802,6 @@ void puf_load_weights_into(Float dst, Prec params,
     int64_t nbytes = numel(dst.shape) * sizeof(float);
     FILE* fp = fopen(path, "rb");
     assert(fp && "failed to open weights for reading");
-    // Exact size: a larger file (another build's encoder, a wider net) would otherwise load
-    // its first bytes into the wrong tensors without complaint.
-    fseek(fp, 0, SEEK_END);
-    if (ftell(fp) != nbytes) {
-        fprintf(stderr, "%s: %ld bytes, this policy needs %lld (model size or env build flags differ)\n",
-            path, ftell(fp), (long long)nbytes);
-        exit(1);
-    }
-    rewind(fp);
     char* buf = (char*)malloc(nbytes);
     size_t nread = fread(buf, 1, nbytes, fp);
     fclose(fp);
@@ -2149,113 +1839,55 @@ static void master_weights_setup(Float* mw, Prec* param,
     }
 }
 
-// Training epochs for the run. train.budget = agents (default): total_timesteps counts
-// every agent row, frozen opponents included. learner: it counts learner rows only, so a
-// run's length is its learning budget whatever share of rows frozen policies take.
-static long puf_train_epochs(Ini* ini, long total_agents, long learner_agents, int world_size) {
-    const char* budget = puf_ini_get_str(ini, "train", "budget");
-    assert((!strcmp(budget, "agents") || !strcmp(budget, "learner")) && "train.budget must be agents or learner");
-    long rows = strcmp(budget, "learner") ? total_agents : learner_agents;
-    long batch = rows * (long)puf_ini_get(ini, "train", "horizon");
-    return (long)puf_ini_get(ini, "train", "total_timesteps") / world_size / batch;
-}
-
-// PPO splits the learner's rows into minibatches of whole horizon-length sequences. Frozen
-// policies leave learner row counts that rarely divide evenly, so take the minibatch count
-// nearest the request and round each minibatch up. The few trailing pad rows (fewer than the
-// minibatch count) weigh 0 in the loss, so every learner row trains once per epoch and the size
-// stays within a few percent of the request. Returns the padded row count; the config and the
-// sweep get the main learner's size. Rows that already divide are unchanged.
-static int puf_resolve_minibatch(Hypers* hypers, int rows) {
-    int horizon = hypers->horizon, requested = hypers->minibatch_size;
-    int want = requested / horizon;
-    int n = (rows + want / 2) / want;
-    n = n > 0 ? n : 1;
-    int segs = (rows + n - 1) / n;
-    int resolved = segs * horizon;
-    if (resolved == requested) {
-        return n * segs;
-    }
-    fprintf(stderr, "train.minibatch_size %d -> %d: %d learner rows in %d minibatches, %d pad rows\n",
-        requested, resolved, rows, n, n * segs - rows);
-    hypers->minibatch_size = resolved;
-    return n * segs;
-}
-
-// An integer-valued [train] key in [lo, hi]; anything else exits (no silent truncation).
-static int puf_int_key(Dict* d, const char* key, int lo, int hi) {
-    double v = dict_get(d, key);
-    if (v != floor(v) || v < lo || v > hi) {
-        fprintf(stderr, "train.%s = %g: must be an integer in [%d, %d]\n", key, v, lo, hi);
-        exit(1);
-    }
-    return (int)v;
-}
-
-// Hypers from the run config, with [train] read from train (a league member's overrides).
-static Hypers puf_hypers(Ini* ini, Dict* train, TrainContext* ctx) {
-    return (Hypers){
-        .horizon = dict_get(train, "horizon"),
+PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
+    Hypers hypers = {
+        .horizon = puf_ini_get(ini, "train", "horizon"),
         .total_agents = puf_ini_get(ini, "vec", "total_agents"),
         .num_buffers = puf_ini_get(ini, "vec", "num_buffers"),
         .hidden_size = puf_ini_get(ini, "policy", "hidden_size"),
         .num_layers = puf_ini_get(ini, "policy", "num_layers"),
-        .lr = dict_get(train, "learning_rate"),
-        .min_lr_ratio = dict_get(train, "min_lr_ratio"),
-        .anneal_lr = dict_get(train, "anneal_lr") != 0,
-        .momentum = dict_get(train, "momentum"),
-        .minibatch_size = dict_get(train, "minibatch_size"),
-        .replay_ratio = dict_get(train, "replay_ratio"),
-        .total_timesteps = dict_get(train, "total_timesteps"),
-        .max_grad_norm = dict_get(train, "max_grad_norm"),
-        .clip_coef = dict_get(train, "clip_coef"),
-        .vf_clip_coef = dict_get(train, "vf_clip_coef"),
-        .vf_coef = dict_get(train, "vf_coef"),
-        .reward_clip = dict_get(train, "reward_clip"),
-        .ent_coef = dict_get(train, "ent_coef"),
-        .min_ent_coef_ratio = dict_get(train, "min_ent_coef_ratio"),
-        .anneal_ent_coef = dict_get(train, "anneal_ent_coef") != 0,
-        .magnet_coef = dict_get(train, "magnet_coef"),
-        .min_magnet_coef_ratio = dict_get(train, "min_magnet_coef_ratio"),
-        .anneal_magnet_coef = dict_get(train, "anneal_magnet_coef") != 0,
-        .magnet_tau = dict_get(train, "magnet_tau"),
-        .magnet_reverse = dict_get(train, "magnet_reverse") != 0,
-        .gamma = dict_get(train, "gamma"),
-        .gae_lambda = dict_get(train, "gae_lambda"),
-        .vtrace = dict_get(train, "vtrace") != 0,
-        .vtrace_rho_clip = dict_get(train, "vtrace_rho_clip"),
-        .vtrace_c_clip = dict_get(train, "vtrace_c_clip"),
+        .lr = puf_ini_get(ini, "train", "learning_rate"),
+        .min_lr_ratio = puf_ini_get(ini, "train", "min_lr_ratio"),
+        .anneal_lr = puf_ini_get(ini, "train", "anneal_lr") != 0,
+        .momentum = puf_ini_get(ini, "train", "momentum"),
+        .minibatch_size = puf_ini_get(ini, "train", "minibatch_size"),
+        .replay_ratio = puf_ini_get(ini, "train", "replay_ratio"),
+        .total_timesteps = puf_ini_get(ini, "train", "total_timesteps"),
+        .max_grad_norm = puf_ini_get(ini, "train", "max_grad_norm"),
+        .clip_coef = puf_ini_get(ini, "train", "clip_coef"),
+        .vf_clip_coef = puf_ini_get(ini, "train", "vf_clip_coef"),
+        .vf_coef = puf_ini_get(ini, "train", "vf_coef"),
+        .reward_clip = puf_ini_get(ini, "train", "reward_clip"),
+        .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
+        .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
+        .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
+        .gamma = puf_ini_get(ini, "train", "gamma"),
+        .gae_lambda = puf_ini_get(ini, "train", "gae_lambda"),
+        .vtrace = puf_ini_get(ini, "train", "vtrace") != 0,
+        .vtrace_rho_clip = puf_ini_get(ini, "train", "vtrace_rho_clip"),
+        .vtrace_c_clip = puf_ini_get(ini, "train", "vtrace_c_clip"),
         .async = puf_ini_get(ini, "base", "async") != 0,
         .reset_every_horizon = puf_ini_get(ini, "base", "reset_every_horizon") != 0,
         .cudagraphs = puf_ini_get(ini, "base", "cudagraphs") >= 0,
         .profile = puf_ini_get(ini, "base", "profile") != 0,
-        .eval_greedy = false,
-        .enemy_greedy = -1,
         .rank = ctx->rank,
         .world_size = ctx->world_size,
         .gpu_id = ctx->gpu_id,
         .num_threads = puf_ini_get(ini, "vec", "num_threads"),
         .seed = puf_ini_get(ini, "base", "seed"),
-        .icm = puf_int_key(train, "icm", 0, 2),
-        .icm_scale = (float)dict_get(train, "icm_scale"),
-        .icm_beta = (float)dict_get(train, "icm_beta"),
-        .icm_lr = (float)dict_get(train, "icm_lr"),
-        .icm_gamma = (float)dict_get(train, "icm_gamma"),
-        .icm_keep = (float)dict_get(train, "icm_keep"),
-        .icm_grad_clip = (float)dict_get(train, "icm_grad_clip"),
-        .icm_reward_clip = (float)dict_get(train, "icm_reward_clip"),
-        .icm_hidden = puf_int_key(train, "icm_hidden", 1, 65536),
-        .icm_features = puf_int_key(train, "icm_features", 1, 65536),
-        .icm_normalize = puf_int_key(train, "icm_normalize", 0, 1),
-        .icm_rows = puf_int_key(train, "icm_rows", 1, 1 << 20),
-        .icm_episodic = puf_int_key(train, "icm_episodic", 0, 1),
+        .rnd = (int)puf_ini_get(ini, "train", "rnd"),
+        .rnd_scale = (float)puf_ini_get(ini, "train", "rnd_scale"),
+        .rnd_lr = (float)puf_ini_get(ini, "train", "rnd_lr"),
+        .rnd_gamma = (float)puf_ini_get(ini, "train", "rnd_gamma"),
+        .rnd_keep = (float)puf_ini_get(ini, "train", "rnd_keep"),
+        .rnd_grad_clip = (float)puf_ini_get(ini, "train", "rnd_grad_clip"),
+        .rnd_reward_clip = (float)puf_ini_get(ini, "train", "rnd_reward_clip"),
+        .rnd_hidden = (int)puf_ini_get(ini, "train", "rnd_hidden"),
+        .rnd_features = (int)puf_ini_get(ini, "train", "rnd_features"),
+        .rnd_normalize = (int)puf_ini_get(ini, "train", "rnd_normalize"),
+        .rnd_rows = (int)puf_ini_get(ini, "train", "rnd_rows"),
+        .rnd_episodic = (int)puf_ini_get(ini, "train", "rnd_episodic"),
     };
-}
-
-PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
-    Dict* train = puf_ini_section(ini, "train", 0);
-    Hypers hypers = puf_hypers(ini, train, ctx);
-    assert(isfinite(hypers.reward_clip) && hypers.reward_clip >= 0);
     Dict vec_kwargs = {0};
     dict_copy(&vec_kwargs, puf_ini_section(ini, "vec", 0));
     Dict* env_kwargs = puf_ini_section(ini, "env", 0);
@@ -2263,96 +1895,6 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
 
     PuffeRL* pufferl = (PuffeRL*)calloc(1, sizeof(PuffeRL));
     pufferl->hypers = hypers;
-    pufferl->num_learners = 1;
-    const char* league_path = puf_ini_get_str(ini, "base", "league");
-    if (strcmp(league_path, "None")) {
-        Member* league = pufferl->league = (Member*)calloc(LEAGUE_MAX, sizeof(Member));
-        FILE* f = fopen(league_path, "r");
-        assert(f && "cannot open base.league");
-        Member read[LEAGUE_MAX];
-        char opponents[LEAGUE_MAX][256] = {{0}}, pools[LEAGUE_MAX][256] = {{0}};
-        char line[2048];
-        int n = 0, learners = 0;
-        while (fgets(line, sizeof(line), f)) {
-            char* tok = strtok(line, " \t\r\n");
-            if (!tok || tok[0] == '#') {
-                continue;
-            }
-            assert(n < LEAGUE_MAX && "too many league members");
-            Member* m = &read[n];
-            *m = (Member){.weight = 1, .entry = -1};
-            snprintf(m->name, sizeof(m->name), "%s", tok);
-            tok = strtok(NULL, " \t\r\n");
-            assert(tok && sscanf(tok, "%dx%d", &m->hidden, &m->layers) == 2
-                && "league member needs NAME HIDDENxLAYERS");
-            while ((tok = strtok(NULL, " \t\r\n"))) {
-                char* value = strchr(tok, '=');
-                assert(value && "league options are key=value");
-                *value++ = 0;
-                if (!strcmp(tok, "frozen") || !strcmp(tok, "init")) {
-                    m->frozen = tok[0] == 'f';
-                    snprintf(m->path, sizeof(m->path), "%s", value);
-                } else if (!strcmp(tok, "opponents")) {
-                    snprintf(opponents[n], sizeof(opponents[n]), "%s", value);
-                } else if (!strcmp(tok, "weight")) {
-                    m->weight = atof(value);
-                } else if (!strcmp(tok, "pool")) {
-                    snprintf(pools[n], sizeof(pools[n]), "%s", value);
-                } else if (!strcmp(tok, "pfsp")) {
-                    m->pfsp = !strcmp(value, "var") ? 1 : !strcmp(value, "uniform") ? 2 : 0;
-                    assert((m->pfsp || !strcmp(value, "hard")) && "pfsp is hard, var or uniform");
-                } else if (!strcmp(tok, "swap") || !strcmp(tok, "reset")) {
-                    *(tok[0] == 's' ? &m->swap : &m->reset) = atol(value);
-                } else {
-                    assert(!strncmp(tok, "train.", 6) && strcmp(tok, "train.horizon")
-                        && strcmp(tok, "train.total_timesteps")
-                        && "league options: frozen, init, opponents, weight, pool, pfsp, swap, reset, train.KEY");
-                    dict_set(&m->train, tok + 6, atof(value));
-                }
-            }
-            learners += !m->frozen;
-            n++;
-        }
-        fclose(f);
-        // Learners first (file order), then frozen members; opponents resolve after the reorder.
-        int order[LEAGUE_MAX], k = 0;
-        for (int frozen = 0; frozen < 2; frozen++) {
-            for (int i = 0; i < n; i++) {
-                if (read[i].frozen == frozen) {
-                    order[k] = i;
-                    league[k++] = read[i];
-                }
-            }
-        }
-        assert(learners && "league needs a learner");
-        for (int i = 0; i < n; i++) {
-            league[i].opponents = opponents[order[i]][0] ? 0 : (1u << n) - 1;
-            for (char* name = strtok(opponents[order[i]], ","); name; name = strtok(NULL, ",")) {
-                int j = 0;
-                while (j < n && strcmp(league[j].name, name)) {
-                    j++;
-                }
-                assert(j < n && "league opponents= names an unknown member");
-                league[i].opponents |= 1u << j;
-            }
-            for (char* name = strtok(pools[order[i]], ","); name; name = strtok(NULL, ",")) {
-                int j = 0;
-                while (j < learners && strcmp(league[j].name, name)) {
-                    j++;
-                }
-                assert(j < learners && "league pool= names an unknown learner");
-                assert(league[j].hidden == league[i].hidden && league[j].layers == league[i].layers
-                    && "league pool= learners must match the member's HIDDENxLAYERS");
-                league[i].pool |= 1u << j;
-            }
-            assert((league[i].frozen ? !league[i].reset && !league[i].pool == !league[i].swap
-                : !league[i].pool && !league[i].swap)
-                && "pool= with swap= is for frozen members, reset= for learners");
-            league[i].next = league[i].swap ? league[i].swap : league[i].reset;
-        }
-        pufferl->league_size = n;
-        pufferl->num_learners = learners;
-    }
     snprintf(pufferl->env_name, sizeof(pufferl->env_name), "%s", PUFFER_ENV_NAME);
 
     cudaSetDevice(hypers.gpu_id);
@@ -2369,22 +1911,18 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
     int total_agents = dict_get(&vec_kwargs, "total_agents");
     int num_buffers = dict_get(&vec_kwargs, "num_buffers");
     VecEnv* vec = (VecEnv*)calloc(1, sizeof(VecEnv));
-    vec->main_thread = render && PUF_BACKEND != PUF_GPU;
     vec->total_agents = total_agents;
     vec->buffers = num_buffers;
     vec->agents_per_buf = total_agents / num_buffers;
     // Total policies including trainable policies[0]. Default 1 = train only.
-    int num_policies = pufferl->league ? pufferl->league_size
-        : dict_get(&vec_kwargs, "num_policies");
+    int num_policies = dict_get(&vec_kwargs, "num_policies");
     if (num_policies < 1) {
         num_policies = 1;
     }
-#ifndef PUF_GPU_SETUP
-    // Other GPU envs do not yet implement frozen-policy row layouts.
+    // GPU envs have no per-env tags / frozen layout — selfplay and match stay CPU-only.
     assert(!(PUF_BACKEND == PUF_GPU
             && (num_policies > 1 || puf_ini_get(ini, "selfplay", "enabled")))
         && "GPU env backend does not support selfplay or multi-policy (match)");
-#endif
 
     // Discrete action layout. Continuous dims are size 1. Mask width is act_n.
     int num_action_heads = NUM_ATNS;
@@ -2433,12 +1971,12 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
     pufferl->vec = vec;
 
     cudaMalloc((void**)&pufferl->profile.stamps,
-        pufferl->num_learners * 2 * NUM_TE * sizeof(unsigned long long));
-    if (PUF_BACKEND == PUF_GPU || vec->main_thread) {
-        int n = PUF_BACKEND == PUF_GPU ? EV_T * hypers.horizon : NUM_EV;
+        2 * NUM_TE * sizeof(unsigned long long));
+    if (PUF_BACKEND == PUF_GPU) {
+        int H = hypers.horizon;
         pufferl->profile.rollout_ev = (cudaEvent_t*)calloc(
-            1, n * sizeof(cudaEvent_t));
-        for (int i = 0; i < n; i++) {
+            1, EV_T * H * sizeof(cudaEvent_t));
+        for (int i = 0; i < EV_T * H; i++) {
             assert(cudaEventCreate(&pufferl->profile.rollout_ev[i]) == cudaSuccess);
         }
     }
@@ -2446,7 +1984,11 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
     nvmlDeviceGetHandleByIndex(hypers.gpu_id, &pufferl->nvml_device);
 
     int input_size = OBS_SIZE;
+    int hidden_size = hypers.hidden_size;
+    int num_layers = hypers.num_layers;
     int decoder_output_size = is_continuous ? num_action_heads : act_n;
+    int minibatch_segments = hypers.minibatch_size / hypers.horizon;
+    int B_TT = minibatch_segments * hypers.horizon;
     int horizon = hypers.horizon;
     int agents_per_buf = total_agents / num_buffers;
 
@@ -2460,139 +2002,80 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
     cublas_init_stream(pufferl->train_stream);
 
     Allocator* acts = &pufferl->activ_alloc;
-#if PUF_PACKED_MASK
-    assert(!is_continuous);
-    pufferl->sampling_mask = {.shape = {total_agents, act_n}};
-    alloc_register(acts, &pufferl->sampling_mask);
-#endif
+    Allocator* grads = &pufferl->grads_alloc;
 
-    // Policies: learners first (trainable), then frozen opponents (rollout-only).
+    // All policies: policies[0] trainable, rest historical/frozen (rollout-only).
     int hist_hidden = dict_get(&vec_kwargs, "hist_policy_hidden_size");
     int hist_layers = dict_get(&vec_kwargs, "hist_policy_num_layers");
     pufferl->num_policies = vec->num_policies;
-    assert(!(pufferl->num_policies > 1 && !pufferl->league
-            && (hist_hidden <= 0 || hist_layers <= 0))
+    assert(!(pufferl->num_policies > 1 && (hist_hidden <= 0 || hist_layers <= 0))
         && "num_policies > 1 requires hist_policy_hidden_size and hist_policy_num_layers > 0");
     pufferl->policies = (Policy*)calloc(1, pufferl->num_policies * sizeof(Policy));
-    pufferl->learners = (Learner*)calloc(1, pufferl->num_learners * sizeof(Learner));
-    if (pufferl->num_policies > 1 && !is_continuous) {
-        pufferl->sampling_logits = {.shape = {total_agents, decoder_output_size + 1}};
-        alloc_register(acts, &pufferl->sampling_logits);
-    }
 
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
-        pol->frozen = b >= pufferl->num_learners;
-        pol->hidden = pufferl->league ? pufferl->league[b].hidden
-            : pol->frozen ? hist_hidden : hypers.hidden_size;
-        pol->layers = pufferl->league ? pufferl->league[b].layers
-            : pol->frozen ? hist_layers : hypers.num_layers;
+        pol->frozen = (b > 0);
+        int h = pol->frozen ? hist_hidden : hidden_size;
+        int L = pol->frozen ? hist_layers : num_layers;
         int slice = vec->policy_layout[b + 1] - vec->policy_layout[b];
         assert(slice > 0 && "policy has no agents");
 
-        pol->arch = build_arch(input_size, pol->hidden, pol->layers,
+        pol->arch = build_arch(input_size, h, L,
             decoder_output_size, is_continuous, hypers.horizon);
         pol->weights = weights_create(&pol->arch, &pol->params_alloc);
-        Allocator* aalloc = b ? &pol->activ_alloc : acts;
-        pol->buf_acts = (Activations*)calloc(1, num_buffers * sizeof(Activations));
+        Allocator* aalloc = pol->frozen ? &pol->activ_alloc : acts;
+        pol->buf_acts = (Activations*)calloc(
+            1, num_buffers * sizeof(Activations));
         pol->buffer_states = (Prec*)calloc(1, num_buffers * sizeof(Prec));
         for (int i = 0; i < num_buffers; i++) {
-            pol->buf_acts[i] = arch_reg_rollout(&pol->arch, pol->weights, aalloc, slice);
-            pol->buffer_states[i] = {.shape = {pol->layers, slice, pol->hidden}};
+            pol->buf_acts[i] = arch_reg_rollout(
+                &pol->arch, pol->weights, aalloc, slice);
+            pol->buffer_states[i] = {.shape = {L, slice, h}};
             alloc_register(aalloc, &pol->buffer_states[i]);
         }
     }
 
+    // Train-only extras on policies[0] (trainable).
+    Policy* primary = &pufferl->policies[0];
+    if (hypers.async) {
+        pufferl->actor_weights = weights_create(
+            &primary->arch, &pufferl->weight_alloc);
+    }
+    pufferl->train_activs = arch_reg_train(
+        &primary->arch, primary->weights, acts, grads, B_TT);
+
     // Async is Cleanba 2-slot only (lag 1). Sync uses a single slot.
     int async_slots = hypers.async ? 2 : 1;
     pufferl->async_num_slots = async_slots;
+    int rollout_horizon = async_slots * horizon;
     register_rollout_buffers(&pufferl->rollouts,
-        acts, async_slots * horizon, total_agents, input_size, num_action_heads, act_n);
-
-    // Train-only state per learner.
-    for (int l = 0; l < pufferl->num_learners; l++) {
-        Learner* ln = &pufferl->learners[l];
-        Policy* pol = &pufferl->policies[l];
-        ln->hypers = hypers;
-        if (pufferl->league) {
-            Dict over = {0};
-            dict_copy(&over, train);
-            Dict* member = &pufferl->league[l].train;
-            for (int i = 0; i < member->size; i++) {
-                assert(dict_find(train, member->items[i].key)
-                    && "league train.KEY must be a [train] key");
-                dict_set(&over, member->items[i].key, member->items[i].value);
-            }
-            ln->hypers = puf_hypers(ini, &over, ctx);
-            dict_clear(&over);
-        }
-        ln->rows = (vec->policy_layout[l + 1] - vec->policy_layout[l]) * num_buffers;
-        int rows = puf_resolve_minibatch(&ln->hypers, ln->rows);
-        int segs = ln->hypers.minibatch_size / horizon;
-        bool magnet = ln->hypers.magnet_coef > 0;
-        if (hypers.async) {
-            ln->actor_weights = weights_create(&pol->arch, &ln->weight_alloc);
-        }
-        ln->train_activs = arch_reg_train(&pol->arch, pol->weights, acts, &ln->grads_alloc,
-            segs * horizon);
-        if (magnet) {
-            assert(!is_continuous && "magnet KL supports discrete actions only");
-            ln->magnet.arch = pol->arch;
-            ln->magnet.weights = weights_create(&ln->magnet.arch, &ln->magnet.params_alloc);
-            ln->magnet_activs = arch_reg_train(&ln->magnet.arch, ln->magnet.weights,
-                acts, &ln->magnet_grads, segs * horizon);
-        }
-#if PUF_PACKED_MASK
-        ln->minibatch_mask = {.shape = {segs, horizon, act_n}};
-        alloc_register(acts, &ln->minibatch_mask);
-#endif
-        // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
-        if (!hypers.reset_every_horizon) {
-            ln->initial_states = {.shape = {async_slots, pol->layers, rows, pol->hidden}};
-            alloc_register(acts, &ln->initial_states);
-        }
-        register_train_buffers(ln->train_buf, acts, segs, horizon);
-        register_rollout_buffers(&ln->train_rollouts,
-            acts, rows, horizon, input_size, num_action_heads, act_n);
-        register_ppo_buffers(ln->ppo_bufs, acts, segs,
-            horizon, decoder_output_size, is_continuous, magnet);
-        ln->ppo_bufs.magnet_reverse = ln->hypers.magnet_reverse;
-        ln->train_state = {.shape = {pol->layers, rows, pol->hidden}};
-        alloc_register(acts, &ln->train_state);
-        cudaMalloc((void**)&ln->losses, NUM_LOSSES * sizeof(float));
-        cudaMemset(ln->losses, 0, NUM_LOSSES * sizeof(float));
-        muon_init(&ln->muon, &pol->params_alloc, ln->hypers.momentum, acts);
-        ln->icm = NULL;
-        if (!ln->hypers.icm && !ln->hypers.icm_episodic) {
-            fprintf(stderr, "train.icm_episodic = 0 needs train.icm (it only applies with a curiosity reward)\n");
-            exit(1);
-        }
-        if (ln->hypers.icm) {
-            assert(NUM_ATNS == 1 && !is_continuous && "train.icm needs one discrete action head");
-            if (ln->hypers.world_size > 1) {
-                fprintf(stderr, "train.icm: one GPU only (the curiosity module and its value head are not all-reduced)\n");
-                exit(1);
-            }
-            int icm_actions[] = ACT_SIZES;
-            ln->icm = icm_create(&ln->hypers, input_size, icm_actions[0], (unsigned)ln->hypers.seed * 7919u + l,
-                (long)segs * horizon, ln->rows, (int)ln->train_rollouts.observations.shape[0], pol->hidden);
-        }
+        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
+    // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
+    if (!hypers.reset_every_horizon) {
+        pufferl->rollouts.initial_states = {
+            .shape = {async_slots, num_layers, total_agents, hidden_size}};
+        alloc_register(acts, &pufferl->rollouts.initial_states);
     }
-    // The config and the sweep get the minibatch the main learner used.
-    pufferl->hypers.minibatch_size = pufferl->learners[0].hypers.minibatch_size;
-    char mb_value[32];
-    snprintf(mb_value, sizeof(mb_value), "%d", pufferl->hypers.minibatch_size);
-    puf_ini_put(ini, "train.minibatch_size", mb_value);
+    register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
+    register_rollout_buffers(&pufferl->train_rollouts,
+        acts, total_agents, horizon, input_size, num_action_heads, act_n);
+    register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
+        hypers.horizon, decoder_output_size, is_continuous);
+    pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
+    alloc_register(acts, &pufferl->train_state);
 
     cudaMalloc((void**)&pufferl->rng_offset, (num_buffers + 1) * sizeof(long));
     cudaMemset(pufferl->rng_offset, 0, (num_buffers + 1) * sizeof(long));
     cudaMalloc((void**)&pufferl->act_sizes, num_action_heads * sizeof(int));
+    cudaMalloc((void**)&pufferl->losses, NUM_LOSSES * sizeof(float));
+
+    muon_init(&pufferl->muon, &primary->params_alloc, hypers.momentum, acts);
 
     // Allocate all policy param/activ pools, then train grads + shared acts.
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
         alloc_create(&pol->params_alloc);
-        if (b) {
+        if (pol->frozen) {
             alloc_create(&pol->activ_alloc);
         }
         pol->param = {
@@ -2600,47 +2083,33 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
             .shape = {pol->params_alloc.total_elems},
         };
     }
-    for (int l = 0; l < pufferl->num_learners; l++) {
-        Learner* ln = &pufferl->learners[l];
-        if (hypers.async) {
-            alloc_create(&ln->weight_alloc);
-            ln->actor_param = {
-                .data = (precision_t*)ln->weight_alloc.mem,
-                .shape = {ln->weight_alloc.total_elems},
-            };
-        }
-        if (ln->hypers.magnet_coef > 0) {
-            Policy* magnet = &ln->magnet;
-            alloc_create(&magnet->params_alloc);
-            alloc_create(&ln->magnet_grads);
-            magnet->param = {
-                .data = (precision_t*)magnet->params_alloc.mem,
-                .shape = {magnet->params_alloc.total_elems},
-            };
-            master_weights_setup(&magnet->master_weights, &magnet->param,
-                false, pufferl->default_stream);
-        }
-        alloc_create(&ln->grads_alloc);
-        ln->grad = {.data = (precision_t*)ln->grads_alloc.mem,
-            .shape = {ln->grads_alloc.total_elems}};
+    if (hypers.async) {
+        alloc_create(&pufferl->weight_alloc);
     }
+    alloc_create(grads);
     alloc_create(acts);
 
-    // Learners: init + cast param→master now. Frozen: load later via pufferl_load_policy.
+    pufferl->grad = {.data = (precision_t*)grads->mem, .shape = {grads->total_elems}};
+    if (hypers.async) {
+        pufferl->actor_param = {
+            .data = (precision_t*)pufferl->weight_alloc.mem,
+            .shape = {pufferl->weight_alloc.total_elems},
+        };
+    }
+
+    ulong init_seed = hypers.seed;
+    weights_init(&primary->arch,
+        primary->weights, &init_seed, pufferl->default_stream);
+    // Primary: cast param→master now. Frozen: load later via pufferl_load_policy.
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
-        if (!pol->frozen) {
-            ulong init_seed = hypers.seed + b;
-            weights_init(&pol->arch, pol->weights, &init_seed, pufferl->default_stream);
-        }
         master_weights_setup(&pol->master_weights, &pol->param,
             !pol->frozen, pufferl->default_stream);
     }
-    for (int l = 0; hypers.async && l < pufferl->num_learners; l++) {
-        puf_copy(&pufferl->learners[l].actor_param, &pufferl->policies[l].param,
-            pufferl->default_stream);
+    if (hypers.async) {
+        puf_copy(&pufferl->actor_param, &primary->param, pufferl->default_stream);
+        cudaStreamSynchronize(pufferl->default_stream);
     }
-    cudaStreamSynchronize(pufferl->default_stream);
 
     // Per-buffer persistent RNG states
     pufferl->rng_states = (curandStatePhilox4_32_10_t**)calloc(
@@ -2657,13 +2126,21 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx, bool render = false) {
     // Post-create initialization
     cudaMemcpy(pufferl->act_sizes, act_sizes,
         num_action_heads*sizeof(int), cudaMemcpyHostToDevice);
-    for (int l = 0; l < pufferl->num_learners; l++) {
-        Muon* muon = &pufferl->learners[l].muon;
-        cudaMemcpy(muon->lr, &pufferl->learners[l].hypers.lr, sizeof(float),
-            cudaMemcpyHostToDevice);
-        cudaMemset(muon->mb.data, 0, numel(muon->mb.shape) * sizeof(float));
+    cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
+    cudaMemcpy(pufferl->muon.lr, &hypers.lr, sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(pufferl->muon.mb.data, 0, numel(pufferl->muon.mb.shape) * sizeof(float));
+    if (hypers.rnd) {
+        if (hypers.world_size > 1) {
+            fprintf(stderr, "train.rnd: one GPU only\n");
+            exit(1);
+        }
+        pufferl->rnd = rnd_create(&pufferl->hypers, input_size, (unsigned)hypers.seed * 7919u,
+            (long)minibatch_segments * horizon, total_agents, hypers.hidden_size);
     }
 
+#ifdef PUFFER_NETHACK
+    nethack_policy_init(ini);
+#endif
 
     // CPU: per-step net graphs. GPU: full-horizon. Both captured on first use.
     if (hypers.cudagraphs && PUF_BACKEND != PUF_GPU) {
@@ -2823,10 +2300,10 @@ void puf_dashboard_print(Ini* ini, PuffeRL* p, Dict* log, int epoch) {
     double steps = dash_num(log, "agent_steps",
         (double)p->global_step * p->hypers.world_size);
     double sps = dash_num(log, "SPS", 0);
+    long configured = puf_ini_get(ini, "train", "total_timesteps");
     long local_batch = (long)p->hypers.total_agents * p->hypers.horizon;
-    long learner_agents = (long)p->vec->policy_layout[1] * p->hypers.num_buffers;
-    double target = (double)puf_train_epochs(ini, p->hypers.total_agents, learner_agents,
-        p->hypers.world_size) * local_batch * p->hypers.world_size;
+    long local_steps = configured / p->hypers.world_size;
+    double target = (double)((local_steps / local_batch) * local_batch * p->hypers.world_size);
     double remain_sec = sps > 0 && target > steps ? (target - steps) / sps : 0;
     double rollout = dash_num(log, "perf/rollout", 0);
     double train_time = dash_num(log, "perf/train", 0);
@@ -2854,23 +2331,9 @@ void puf_dashboard_print(Ini* ini, PuffeRL* p, Dict* log, int epoch) {
     // Tiny terminal: one-line compact summary.
     if (puf_dashboard_tty && (term_cols < PUF_DASH_W || term_rows <= PUF_DASH_BASE_ROWS)) {
         char compact[512];
-#ifdef PUF_EXACT_EVAL
-        char exact[32] = "pending", best[32] = "pending";
-        DictItem* exact_item = dict_find(log, "env/exploitability");
-        DictItem* best_item = dict_find(log, "env/best_exploitability");
-        if (exact_item) snprintf(exact, sizeof(exact), "%.6f", exact_item->value);
-        if (best_item) snprintf(best, sizeof(best), "%.6f", best_item->value);
-        snprintf(compact, sizeof(compact),
-            "Goofspiel exploit=%s best=%s steps=%s SPS=%s to_go=%s",
-            exact, best, steps_s, sps_s, remaining);
-#else
         snprintf(compact, sizeof(compact),
             "PufferLib 5.0  env=%s  steps=%s  SPS=%s  score=%.3f  epoch=%s  to_go=%s",
             env_name, steps_s, sps_s, dash_num(log, "env/score", 0), epoch_s, remaining);
-#endif
-#ifdef PUF_LIVE_EVAL_COMPACT
-        if (PUF_LIVE_EVAL_ENABLED()) PUF_LIVE_EVAL_COMPACT(compact, sizeof(compact), steps_s, sps_s);
-#endif
         printf("%.*s", term_cols > 1 ? term_cols - 1 : term_cols, compact);
         if (term_rows > 1) {
             dash_eol();
@@ -2948,13 +2411,9 @@ void puf_dashboard_print(Ini* ini, PuffeRL* p, Dict* log, int epoch) {
     }
     dash_blank();
 
-    int extra_rows = 0;
-#ifdef PUF_LIVE_EVAL_DASH
-    extra_rows = PUF_LIVE_EVAL_DASH(puf_dashboard_tty, term_rows - PUF_DASH_BASE_ROWS - 1);
-#endif
     int user_rows = PUF_DASH_MAX_USER_ROWS;
     if (puf_dashboard_tty) {
-        user_rows = term_rows - PUF_DASH_BASE_ROWS - extra_rows - 1;
+        user_rows = term_rows - PUF_DASH_BASE_ROWS - 1;
         if (user_rows < 0) user_rows = 0;
         if (user_rows > PUF_DASH_MAX_USER_ROWS) user_rows = PUF_DASH_MAX_USER_ROWS;
     }
@@ -2966,17 +2425,14 @@ void puf_dashboard_print(Ini* ini, PuffeRL* p, Dict* log, int epoch) {
         const char* key = log->items[i].key;
         if (strncmp(key, "env/", 4) != 0 || strcmp(key, "env/n") == 0) continue;
         const char* sk = key + 4;
-#ifdef PUF_LIVE_EVAL_DASH
-        if (strncmp(sk, "metamon_", 8) == 0) continue;
-#endif
         if (!pending) {
             snprintf(pending_key, sizeof(pending_key), "%s", sk);
             pending_val = log->items[i].value;
             pending = 1;
         } else {
             char ls[32], rs[32];
-            snprintf(ls, sizeof(ls), strstr(pending_key, "exploitability") ? "%.7f" : "%.3f", pending_val);
-            snprintf(rs, sizeof(rs), strstr(sk, "exploitability") ? "%.7f" : "%.3f", log->items[i].value);
+            snprintf(ls, sizeof(ls), "%.3f", pending_val);
+            snprintf(rs, sizeof(rs), "%.3f", log->items[i].value);
             printf("%s│%s %s%-25.25s%s %s%9.9s%s   %s%-25.25s%s %s%9.9s%s    %s│%s",
                 PUF_W, PUF_R, PUF_A, pending_key, PUF_R, PUF_W, ls, PUF_R,
                 PUF_A, sk, PUF_R, PUF_W, rs, PUF_R, PUF_W, PUF_R);
@@ -2987,7 +2443,7 @@ void puf_dashboard_print(Ini* ini, PuffeRL* p, Dict* log, int epoch) {
     }
     if (pending) {
         char ls[32];
-        snprintf(ls, sizeof(ls), strstr(pending_key, "exploitability") ? "%.7f" : "%.3f", pending_val);
+        snprintf(ls, sizeof(ls), "%.3f", pending_val);
         printf("%s│%s %s%-25.25s%s %s%9.9s%s   %-25.25s %9.9s    %s│%s",
             PUF_W, PUF_R, PUF_A, pending_key,
             PUF_R, PUF_W, ls, PUF_R, "", "", PUF_W, PUF_R);
@@ -3087,14 +2543,15 @@ static void log_history_bin_mean(PufLogHistory* h, const char* key,
 }
 
 double rollout_start(PuffeRL* p, int slot) {
+#ifdef PUFFER_NETHACK
+    nethack_policy_on_rollout(p->global_step, p->hypers.total_timesteps);
+#endif
     p->write_slot = slot;
     if (p->hypers.async) {
-        for (int l = 0; l < p->num_learners; l++) {
-            Prec* param = &p->policies[l].param;
-            cudaMemcpyAsync(p->learners[l].actor_param.data, param->data,
-                numel(param->shape) * sizeof(precision_t), cudaMemcpyDeviceToDevice,
-                p->default_stream);
-        }
+        Prec* param = &p->policies[0].param;
+        int64_t n = numel(param->shape);
+        cudaMemcpyAsync(p->actor_param.data, param->data,
+            n * sizeof(precision_t), cudaMemcpyDeviceToDevice, p->default_stream);
         cudaStreamSynchronize(p->default_stream);
     }
     if (p->hypers.reset_every_horizon) {
@@ -3134,28 +2591,19 @@ typedef struct {
     float scores[TRAIN_RESULT_MAX_POINTS];
     float costs[TRAIN_RESULT_MAX_POINTS];
     float step_points[TRAIN_RESULT_MAX_POINTS];
-    // Appended fields. Legacy writers (the Python sweep workers) send only the fields
-    // above; the sweep parent accepts both sizes and treats these as unreported (0).
-    float minibatch_size;  // minibatch the trial trained with
-    float learner_steps;   // agent steps of learner rows (frozen-policy rows excluded)
 } TrainResult;
-#define TRAIN_RESULT_LEGACY_BYTES offsetof(TrainResult, minibatch_size)
 
 #define EVAL_RENDER 0
 #define EVAL_SCORE 1
 #define EVAL_MATCH 2
 
-// Named leagues can hold up to 32 opponents. Policy tensors and
-// layouts are dynamically allocated; this small bookkeeping array was the only
-// remaining eight-opponent limit.
-#define SELFPLAY_MAX_HIST 32
+#define SELFPLAY_MAX_HIST 8
 #define SELFPLAY_MAX_LADDER 16
 #define SELFPLAY_PATH_MAX 4096
 // One historical opponent ↔ policies[policy_idx] (env tag == policy_idx).
 typedef struct {
     int policy_idx;
     long opp_started_step;
-    char path[SELFPLAY_PATH_MAX];  // weights in this bank (resume)
 } SelfplayHist;
 
 typedef struct {
@@ -3184,219 +2632,6 @@ const char* selfplay_sample(Selfplay* sp) {
     return sp->pool[idx];
 }
 
-// League snapshot pool and exploiter resets (see Member). Learner l's checkpoint joins the pool
-// when a frozen member draws from it.
-static void league_pool_add(PuffeRL* p, int l, const char* path) {
-    bool used = false;
-    for (int b = p->num_learners; b < p->league_size; b++) {
-        used |= p->league[b].pool >> l & 1;
-    }
-    if (used) {
-        p->pool = (PoolEntry*)realloc(p->pool, (p->pool_size + 1) * sizeof(PoolEntry));
-        p->pool[p->pool_size] = (PoolEntry){.learner = l};
-        snprintf(p->pool[p->pool_size++].path, sizeof(p->pool[0].path), "%s", path);
-    }
-}
-
-static void league_checkpoint_path(PuffeRL* p, int l, const char* dir, char* out, int size) {
-    snprintf(out, size, "%s/%s%s%016ld.bin", dir, l ? p->league[l].name : "", l ? "_" : "", p->global_step);
-}
-
-// Called after vec_log: credits the period's games to each bank's snapshot, then swaps and resets.
-static void league_step(PuffeRL* p, Dict* log, const char* dir, unsigned* rng) {
-    long step = p->global_step * p->hypers.world_size;
-    DictItem* episodes = dict_find(log, "env/n");
-    char key[64], path[4200];
-    FILE* out = NULL;
-    for (int b = p->num_learners; b < p->league_size; b++) {
-        Member* m = &p->league[b];
-        snprintf(key, sizeof(key), "env/hist_n_bank_%d", b - p->num_learners);
-        DictItem* n = dict_find(log, key);
-        snprintf(key, sizeof(key), "env/hist_score_bank_%d", b - p->num_learners);
-        DictItem* score = dict_find(log, key);
-        if (m->entry >= 0 && episodes && n && score) {
-            p->pool[m->entry].games += n->value * episodes->value;
-            p->pool[m->entry].score += score->value * episodes->value;
-        }
-        if (!m->swap || step < m->next) {
-            continue;
-        }
-        m->next = step + m->swap;
-        double weights[4096], total = 0;
-        int count = p->pool_size < 4096 ? p->pool_size : 4096, first = p->pool_size - count;
-        for (int i = 0; i < count; i++) {
-            PoolEntry* e = &p->pool[first + i];
-            double q = (e->score + 1) / (e->games + 2);
-            weights[i] = !(m->pool >> e->learner & 1) ? 0
-                : m->pfsp == 0 ? (1 - q) * (1 - q) : m->pfsp == 1 ? q * (1 - q) : 1;
-            total += weights[i];
-        }
-        if (total <= 0) {
-            continue;
-        }
-        double r = (double)rand_r(rng) / ((double)RAND_MAX + 1) * total;
-        int pick = 0;
-        while (pick < count - 1 && (r -= weights[pick]) >= 0) {
-            pick++;
-        }
-        m->entry = first + pick;
-        PoolEntry* e = &p->pool[m->entry];
-        pufferl_load_policy(p, b, e->path);
-        snprintf(path, sizeof(path), "%s/league.txt", dir);
-        out = out ? out : fopen(path, "a");
-        if (out) {
-            fprintf(out, "%ld swap %s %s score=%.4f games=%.0f\n", step, m->name, e->path,
-                (e->score + 1) / (e->games + 2), e->games);
-        }
-    }
-    for (int l = 0; l < p->num_learners; l++) {
-        Member* m = &p->league[l];
-        if (!m->reset || step < m->next) {
-            continue;
-        }
-        m->next = step + m->reset;
-        Learner* ln = &p->learners[l];
-        league_checkpoint_path(p, l, dir, path, sizeof(path));
-        puf_save_weights(p->policies[l].master_weights, path);
-        league_pool_add(p, l, path);
-        snprintf(path, sizeof(path), "%s/%s_init.bin", dir, m->name);
-        pufferl_load_policy(p, l, path);
-        cudaMemset(ln->muon.mb.data, 0, numel(ln->muon.mb.shape) * sizeof(float));
-        if (ln->hypers.magnet_coef > 0) {
-            puf_copy(&ln->magnet.param, &p->policies[l].param, p->default_stream);
-            cudaMemcpyAsync(ln->magnet.master_weights.data, p->policies[l].master_weights.data,
-                numel(ln->magnet.master_weights.shape) * sizeof(float),
-                cudaMemcpyDeviceToDevice, p->default_stream);
-        }
-        cudaDeviceSynchronize();
-        snprintf(path, sizeof(path), "%s/league.txt", dir);
-        out = out ? out : fopen(path, "a");
-        if (out) {
-            fprintf(out, "%ld reset %s\n", step, m->name);
-        }
-    }
-    if (out) {
-        fclose(out);
-    }
-}
-
-// Pause / resume (base.resume). state/ in the run's checkpoint directory holds each learner's weights, magnet and Muon
-// momentum, the epoch and step (so the annealing schedules continue), and the selfplay and league pools with the
-// weights each frozen bank holds. Env states are not kept: games in progress restart. Single process only.
-static void puf_float_load(Float f, const char* path) {
-    long n = numel(f.shape);
-    FILE* fp = fopen(path, "rb");
-    assert(fp && "missing resume state file");
-    fseek(fp, 0, SEEK_END);
-    assert(ftell(fp) == n * (long)sizeof(float) && "resume state file has the wrong size");
-    rewind(fp);
-    float* host = (float*)malloc(n * sizeof(float));
-    assert(fread(host, sizeof(float), n, fp) == (size_t)n);
-    fclose(fp);
-    cudaMemcpy(f.data, host, n * sizeof(float), cudaMemcpyHostToDevice);
-    free(host);
-}
-
-static void puf_state_save(PuffeRL* p, Selfplay* sp, const char* dir, unsigned league_rng) {
-    char path[4200];
-    snprintf(path, sizeof(path), "%s/state", dir);
-    mkdir_p(path);
-    for (int l = 0; l < p->num_learners; l++) {
-        Learner* ln = &p->learners[l];
-        snprintf(path, sizeof(path), "%s/state/learner%d.bin", dir, l);
-        puf_save_weights(p->policies[l].master_weights, path);
-        strcat(path, ".muon");
-        puf_save_weights(ln->muon.mb, path);
-        if (ln->hypers.magnet_coef > 0) {
-            snprintf(path, sizeof(path), "%s/state/learner%d.bin.magnet", dir, l);
-            puf_save_weights(ln->magnet.master_weights, path);
-        }
-    }
-    snprintf(path, sizeof(path), "%s/state/state.txt", dir);
-    FILE* f = fopen(path, "w");
-    assert(f && "cannot write state.txt");
-    fprintf(f, "%ld %ld %d\n%d %u\n", p->epoch, p->global_step, p->num_learners, sp->pool_size, sp->rng);
-    for (int i = 0; i < sp->pool_size; i++) {
-        fprintf(f, "%s\n", sp->pool[i]);
-    }
-    fprintf(f, "%d\n", sp->num_hist);
-    for (int s = 0; s < sp->num_hist; s++) {
-        fprintf(f, "%ld %s\n", sp->hist[s].opp_started_step, sp->hist[s].path[0] ? sp->hist[s].path : "-");
-    }
-    fprintf(f, "%d %d %u\n", p->league_size, p->pool_size, league_rng);
-    for (int b = 0; b < p->league_size; b++) {
-        fprintf(f, "%ld %d\n", p->league[b].next, p->league[b].entry);
-    }
-    for (int i = 0; i < p->pool_size; i++) {
-        fprintf(f, "%d %.17g %.17g %s\n", p->pool[i].learner, p->pool[i].score, p->pool[i].games, p->pool[i].path);
-    }
-    fclose(f);
-}
-
-// Reads the rest of a state.txt line (a path) into out.
-static void puf_state_line(FILE* f, char* out, int size) {
-    assert(fgets(out, size, f) && "state.txt ends early");
-    out[strcspn(out, "\r\n")] = 0;
-}
-
-static void puf_state_load(PuffeRL* p, Selfplay* sp, const char* dir, unsigned* league_rng) {
-    char path[4200], line[4200];
-    snprintf(path, sizeof(path), "%s/state/state.txt", dir);
-    FILE* f = fopen(path, "r");
-    assert(f && "base.resume = 1 needs state/state.txt in the run's checkpoint directory");
-    int learners, pool, hist, members;
-    assert(fscanf(f, "%ld %ld %d %d %u ", &p->epoch, &p->global_step, &learners, &pool, &sp->rng) == 5);
-    assert(learners == p->num_learners && "resume: learner count differs");
-    assert((pool == 0 || pool <= sp->max_size) && "resume: selfplay pool larger than selfplay.max_size");
-    for (int i = 0; i < pool; i++) {
-        puf_state_line(f, sp->pool[i], sizeof(sp->pool[i]));
-    }
-    sp->pool_size = pool;
-    assert(fscanf(f, "%d ", &hist) == 1 && hist == sp->num_hist && "resume: frozen bank count differs");
-    for (int s = 0; s < hist; s++) {
-        SelfplayHist* h = &sp->hist[s];
-        assert(fscanf(f, "%ld ", &h->opp_started_step) == 1);
-        puf_state_line(f, h->path, sizeof(h->path));
-        if (strcmp(h->path, "-")) {
-            pufferl_load_policy(p, h->policy_idx, h->path);
-        } else {
-            h->path[0] = 0;
-        }
-    }
-    assert(fscanf(f, "%d %d %u ", &members, &p->pool_size, league_rng) == 3);
-    assert(members == p->league_size && "resume: league member count differs");
-    for (int b = 0; b < members; b++) {
-        assert(fscanf(f, "%ld %d ", &p->league[b].next, &p->league[b].entry) == 2);
-    }
-    p->pool = (PoolEntry*)realloc(p->pool, (p->pool_size + 1) * sizeof(PoolEntry));
-    for (int i = 0; i < p->pool_size; i++) {
-        PoolEntry* e = &p->pool[i];
-        assert(fscanf(f, "%d %lg %lg ", &e->learner, &e->score, &e->games) == 3);
-        puf_state_line(f, e->path, sizeof(e->path));
-    }
-    fclose(f);
-    for (int b = 0; b < members; b++) {
-        if (p->league[b].entry >= 0) {
-            pufferl_load_policy(p, b, p->pool[p->league[b].entry].path);
-        }
-    }
-    for (int l = 0; l < p->num_learners; l++) {
-        Learner* ln = &p->learners[l];
-        snprintf(path, sizeof(path), "%s/state/learner%d.bin", dir, l);
-        puf_load_weights_into(p->policies[l].master_weights, p->policies[l].param, p->default_stream, path);
-        strcat(path, ".muon");
-        puf_float_load(ln->muon.mb, path);
-        if (ln->hypers.magnet_coef > 0) {
-            snprintf(path, sizeof(path), "%s/state/learner%d.bin.magnet", dir, l);
-            puf_load_weights_into(ln->magnet.master_weights, ln->magnet.param, p->default_stream, path);
-        }
-    }
-    cudaDeviceSynchronize();
-    p->last_log_step = p->global_step;
-    snprintf(line, sizeof(line), "%s/state", dir);
-    printf("Resumed %s at epoch %ld, %ld agent steps\n", line, p->epoch, p->global_step);
-}
-
 typedef struct {
     char section[64];
     char key[64];
@@ -3413,39 +2648,9 @@ typedef struct {
     pid_t pid;
     float* sample;
     TrainResult result;
-    char log[512];  // the worker's stderr; kept only if it fails
 } SweepJob;
 
-static void sweep_replay_observation(void* context, const float* values,
-        float score, float cost, int failed) {
-    ProteinSweep* protein = (ProteinSweep*)context;
-    float* normalized = (float*)calloc(protein->dim, sizeof(float));
-    for (int i = 0; i < protein->dim; i++) {
-        normalized[i] = space_normalize(&protein->space->spaces[i], values[i]);
-        assert(isfinite(normalized[i]) && normalized[i] >= -1 && normalized[i] <= 1);
-    }
-    protein_sweep_observe(protein, normalized, score, cost, failed);
-    free(normalized);
-}
-
 void run_sweep(Ini* ini, const char* exe_path) {
-#ifdef PUF_SWEEP_PREPARE
-    PUF_SWEEP_PREPARE(ini);
-#endif
-    // Optional env-owned worker: it can let train exit before scoring on the
-    // same GPU, then return the unchanged TrainResult pipe protocol. Ordinary
-    // sweeps still spawn this binary directly.
-    Dict* sweep_options = puf_ini_section(ini, "sweep", 0);
-    DictItem* worker = dict_find(sweep_options, "worker_path");
-    const char* worker_path = worker && worker->str && strcmp(worker->str, "None")
-        ? worker->str : exe_path;
-    DictItem* trial_steps = dict_find(sweep_options, "trial_timesteps");
-    if (trial_steps) {
-        assert(trial_steps->value > 0);
-        char value[64];
-        snprintf(value, sizeof(value), "%.17g", trial_steps->value);
-        puf_ini_put(ini, "train.total_timesteps", value);
-    }
     // Build SweepSpace + param map from [sweep.<section>.<key>] sections.
     const char* goal = puf_ini_get_str(ini, "sweep", "goal");
     assert((strcmp(goal, "maximize") == 0 || strcmp(goal, "minimize") == 0)
@@ -3493,26 +2698,6 @@ void run_sweep(Ini* ini, const char* exe_path) {
 
         float min_v = dict_get(dict, "min");
         float max_v = dict_get(dict, "max");
-        DictItem* step_item = dict_find(dict, "step");
-        double step_value = step_item ? step_item->value : 0;
-        assert(!step_item || !step_item->str || puf_ini_parse_val(step_item->str, &step_value));
-        float step = step_value;
-        assert(isfinite(step) && step >= 0 && (!step_value || step > 0)
-            && "sweep step must be finite, nonnegative and representable as float");
-        if (step) {
-            assert(type == SPACE_LINEAR && !is_integer && "sweep step requires uniform");
-            assert((min_v == max_v || (min_v + step > min_v && max_v - step < max_v))
-                && "sweep step must separate adjacent float values");
-            float intervals = (max_v - min_v) / step;
-            assert(isfinite(intervals) && intervals >= 0
-                && fabsf(intervals - roundf(intervals)) <= 4 * FLT_EPSILON * fmaxf(1, intervals)
-                && "sweep range must contain a whole number of steps");
-        }
-        if (min_v == max_v) {
-            assert((float)puf_ini_get(ini, params[n_params].section,
-                params[n_params].key) == min_v && "fixed sweep range must match config");
-            continue;
-        }
         const char* scale_s = dict_get_str(dict, "scale");
         float scale;
         if (strcmp(scale_s, "auto") == 0) {
@@ -3526,15 +2711,13 @@ void run_sweep(Ini* ini, const char* exe_path) {
         }
 
         space->spaces[n_params] = (Space){
-            .type = type, .min = min_v, .max = max_v, .scale = scale,
-            .is_integer = is_integer, .step = step};
+            .type = type, .min = min_v, .max = max_v, .scale = scale, .is_integer = is_integer};
         if (strcmp(dict->name, "sweep.train.total_timesteps") == 0) {
             space->cost_idx = n_params;
         }
         n_params++;
     }
     space->num = n_params;
-    assert(n_params > 0 && "sweep requires at least one varying parameter; use train otherwise");
 
     int max_runs = puf_ini_get(ini, "sweep", "max_runs");
     int downsample = puf_ini_get(ini, "sweep", "downsample");
@@ -3594,42 +2777,6 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int next_run_id = 0;
     int completed = 0;
     int active = 0;
-    FILE* history = NULL;
-    const char* history_path = puf_ini_get_str(ini, "sweep", "history_path");
-    // history_path = None still records every trial: an automatic per-sweep file under the log dir
-    // (resume by pointing history_path at it). Needs final-score trials (downsample = 1).
-    char auto_history[512];
-    if ((!strcmp(history_path, "None") || !*history_path) && downsample == 1) {
-        snprintf(auto_history, sizeof(auto_history), "%s/%s/sweep_%ld.history",
-            puf_ini_get_str(ini, "base", "log_dir"), puf_ini_get_str(ini, "base", "env_name"), (long)time(NULL));
-        history_path = auto_history;
-    }
-    if (strcmp(history_path, "None") && *history_path) {
-        if (downsample != 1) {
-            fprintf(stderr, "Sweep history requires sweep.downsample=1 (final scores)\n");
-            exit(1);
-        }
-        PufSweepHistoryParam* defs = (PufSweepHistoryParam*)calloc(n_params, sizeof(*defs));
-        for (int i = 0; i < n_params; i++) {
-            snprintf(defs[i].key, sizeof(defs[i].key), "%s.%s", params[i].section, params[i].key);
-            char section[160]; snprintf(section, sizeof(section), "sweep.%s", defs[i].key);
-            snprintf(defs[i].distribution, sizeof(defs[i].distribution), "%s",
-                puf_ini_get_str(ini, section, "distribution"));
-            defs[i].min = space->spaces[i].min;
-            defs[i].max = space->spaces[i].max;
-        }
-        history = puf_sweep_history_open(history_path, defs, n_params,
-            sweep_replay_observation, protein, &completed, &next_run_id);
-        free(defs);
-        protein_sweep_restore_suggestions(protein, next_run_id > 0 ? next_run_id - 1 : 0);
-        printf("sweep restored completed=%d observations=%d next_run=%d total_target=%d history=%s\n",
-            completed, protein->succ_n, next_run_id, max_runs, history_path);
-    }
-    printf("sweep objective=%s goal=%s trials=%d\n",
-        puf_ini_get_str(ini, "sweep", "metric"), goal, max_runs);
-#ifdef PUF_SWEEP_VALIDATE
-    int rejected_configs = 0;
-#endif
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
@@ -3675,36 +2822,6 @@ void run_sweep(Ini* ini, const char* exe_path) {
                     params[p].section, params[p].key);
                 puf_ini_put(ini, key, buf);
             }
-#ifdef PUF_SWEEP_RESOLVE
-            if (job.run) {
-                PUF_SWEEP_RESOLVE(ini);
-                for (int p = 0; p < space->num; p++) {
-                    float val = puf_ini_get(ini, params[p].section, params[p].key);
-                    job.sample[p] = space_normalize(&space->spaces[p], val);
-                }
-            }
-#endif
-#ifdef PUF_SWEEP_VALIDATE
-            const char* config_error = PUF_SWEEP_VALIDATE(ini);
-            if (config_error) {
-                fprintf(stderr, "sweep skip invalid configuration: %s\n", config_error);
-                if (!job.run || ++rejected_configs >= 1024) {
-                    fprintf(stderr, "sweep has no usable starting layout or too many consecutive invalid suggestions\n");
-                    exit(1);
-                }
-                protein_sweep_observe(protein, job.sample, NAN, max_cost, 1);
-                --i; // Refill this slot without spawning CUDA or spending a trial.
-                continue;
-            }
-            rejected_configs = 0;
-            printf("sweep start run=%d agents=%.0f buffers=%.0f threads=%.0f "
-                "horizon=%.0f minibatch=%.0f replay=%.3g width=%.0f layers=%.0f\n",
-                job.run,
-                puf_ini_get(ini, "vec", "total_agents"), puf_ini_get(ini, "vec", "num_buffers"),
-                puf_ini_get(ini, "vec", "num_threads"), puf_ini_get(ini, "train", "horizon"),
-                puf_ini_get(ini, "train", "minibatch_size"), puf_ini_get(ini, "train", "replay_ratio"),
-                puf_ini_get(ini, "policy", "hidden_size"), puf_ini_get(ini, "policy", "num_layers"));
-#endif
             char run_id[128];
             snprintf(run_id, sizeof(run_id), "sweep_%ld_%04d",
                 (long)(1000.0 * wall_clock()), job.run);
@@ -3725,7 +2842,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
                 nkeys += ini->sections[s].size;
             }
             char** argv = (char**)calloc(nkeys + 3, sizeof(char*));
-            argv[0] = (char*)worker_path;
+            argv[0] = (char*)exe_path;
             argv[1] = (char*)"train";
             int argc = 2;
             char full_key[PUF_DICT_MAX_KEY * 2];
@@ -3752,16 +2869,9 @@ void run_sweep(Ini* ini, const char* exe_path) {
             posix_spawn_file_actions_t actions;
             posix_spawn_file_actions_init(&actions);
             posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-            // Each worker's stderr goes to <log_dir>/<env>/<run_id>.err, kept only if the trial fails.
-            char err_dir[400];
-            snprintf(err_dir, sizeof(err_dir), "%s/%s", puf_ini_get_str(ini, "base", "log_dir"),
-                puf_ini_get_str(ini, "base", "env_name"));
-            mkdir_p(err_dir);
-            snprintf(job.log, sizeof(job.log), "%s/%s.err", err_dir, run_id);
-            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, job.log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             posix_spawn_file_actions_addopen(
                 &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-            assert(posix_spawnp(&job.pid, worker_path, &actions, NULL, argv, environ) == 0
+            assert(posix_spawnp(&job.pid, exe_path, &actions, NULL, argv, environ) == 0
                 && "posix_spawn train failed");
             posix_spawn_file_actions_destroy(&actions);
             for (int a = 2; a < argc; a++) {
@@ -3793,70 +2903,25 @@ void run_sweep(Ini* ini, const char* exe_path) {
         close(job->fd);
         job->pid = 0;
         active--;
-        bool legacy_result = nread == (int)TRAIN_RESULT_LEGACY_BYTES;
-        if (legacy_result) job->result.minibatch_size = job->result.learner_steps = 0;
 
-        if ((nread != (int)sizeof(job->result) && !legacy_result)
+        if (nread != (int)sizeof(job->result)
                 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            fprintf(stderr, "sweep worker run=%d failed; marking sample bad. Log %s:\n", job->run, job->log);
-            FILE* err = fopen(job->log, "r");
-            if (err) {
-                char lines[5][256] = {{0}}; int count = 0;
-                while (fgets(lines[count % 5], sizeof(lines[0]), err)) count++;
-                for (int k = count > 5 ? count - 5 : 0; k < count; k++) fprintf(stderr, "    %s", lines[k % 5]);
-                fclose(err);
-            }
+            fprintf(stderr, "sweep worker run=%d failed; marking sample bad\n",
+                job->run);
             protein_sweep_observe(protein, job->sample, NAN, max_cost, 1);
-            if (history) {
-                for (int p = 0; p < n_params; p++)
-                    samples[p] = space_unnormalize(&space->spaces[p], job->sample[p]);
-                puf_sweep_history_append(history, job->run, samples, n_params, NAN, max_cost, 1);
-            }
             assert(++failed_workers <= 1000 && "too many failed sweep workers");
             continue;
-        }
-        unlink(job->log);
-        // A stopped Mario worker reports the budget it actually trained. Keep
-        // that point at its actual cost coordinate rather than the requested
-        // multi-billion-step budget. Completed rollout rounding is negligible.
-#ifdef PUF_SWEEP_ACTUAL_BUDGET
-        if (space->cost_idx >= 0 && job->result.steps > 0) {
-            Space* budget = &space->spaces[space->cost_idx];
-            float requested = space_unnormalize(budget, job->sample[space->cost_idx]);
-            if (job->result.steps < 0.98f * requested) {
-                float actual = fmaxf(budget->min * 1.00001f, job->result.steps);
-                job->sample[space->cost_idx] = space_normalize(budget, actual);
-            }
-        }
-#endif
-        // A trial whose learner rows forced another minibatch reports the size it used;
-        // observe the point where it actually ran (clamped to the searched range).
-        if (job->result.minibatch_size > 0) {
-            for (int p = 0; p < space->num; p++) {
-                if (strcmp(params[p].section, "train") || strcmp(params[p].key, "minibatch_size")) continue;
-                Space* range = &space->spaces[p];
-                float used = fminf(range->max, fmaxf(range->min, job->result.minibatch_size));
-                job->sample[p] = space_normalize(range, used);
-            }
         }
         // points[]: learning-curve downsample, or 1 final score (e.g. selfplay).
         for (int pi = 0; pi < job->result.points; pi++) {
             protein_sweep_observe(protein, job->sample,
                 job->result.scores[pi], job->result.costs[pi], 0);
         }
-        if (history) {
-            assert(job->result.points == 1);
-            for (int p = 0; p < n_params; p++)
-                samples[p] = space_unnormalize(&space->spaces[p], job->sample[p]);
-            puf_sweep_history_append(history, job->run, samples, n_params,
-                job->result.score, job->result.cost, 0);
-        }
-        printf("sweep run=%d score=%.9f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
+        printf("sweep run=%d score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
             job->run, job->result.score, job->result.cost, job->result.steps,
             job->random, job->gp_obs, job->pareto);
         completed++;
     }
-    if (history) fclose(history);
 }
 
 // Sweep objective: bare names → env/<name>; keys with '/' used as-is.
@@ -3919,9 +2984,9 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
         result.score = match ? dict_get(&el, "env/policy_0_score")
             : (m ? m->value : dict_get(&el, "env/score"));
         result.perf = dict_get(&el, "env/perf");
-        // Only envs with draws log draw_rate (games, not e.g. poker or breakout).
-        DictItem* d = dict_find(&el, "env/draw_rate");
-        result.draw = d ? d->value : 0;
+        if (match) {
+            result.draw = dict_get(&el, "env/draw_rate");
+        }
         result.games = (int)n;
         dict_clear(&el);
         return result;
@@ -3932,7 +2997,6 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
 #ifdef PUF_CONFIGURE
     PUF_CONFIGURE(ini, "eval");
 #endif
-    puf_ini_put(ini, "base.league", "None");  // evals run one policy (match: two)
     int match = mode == EVAL_MATCH;
     long eval_agents = puf_ini_get(ini, "base", "eval_agents");
     if (render) {
@@ -3969,20 +3033,10 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
         puf_ini_put(ini, "selfplay.enabled", "0");
     }
     puf_ini_put(ini, "base.reset_every_horizon", "0");
-    // Evals only act: no curiosity module (it trains, and needs horizon > 1).
-    puf_ini_put(ini, "train.icm", "0");
-    puf_ini_put(ini, "train.icm_episodic", "1");
     if (render) {
         puf_ini_put(ini, "train.horizon", "1");
     }
-    PuffeRL* p = create_pufferl(ini, ctx, render);
-    p->hypers.eval_greedy = puf_ini_get(ini, "base", "eval_greedy") > 0;
-    if (p->hypers.eval_greedy) printf("Evaluation actions: greedy (masked argmax)\n");
-    if (match && puf_ini_get(ini, "base", "enemy_greedy") >= 0) {
-        p->hypers.enemy_greedy = puf_ini_get(ini, "base", "enemy_greedy") > 0;
-        printf("Match actions: learner %s, enemy %s\n", p->hypers.eval_greedy ? "greedy" : "sampled",
-            p->hypers.enemy_greedy ? "greedy" : "sampled");
-    }
+    PuffeRL* p = create_pufferl(ini, ctx);
     if (match) {
         char a_buf[4096], b_buf[4096];
         const char* a = puf_checkpoint_path_key(ini, "load_model_path", a_buf, sizeof(a_buf));
@@ -4012,9 +3066,9 @@ EvalResult run_eval(Ini* ini, TrainContext* ctx, int mode, int verbose,
         if (p && p->policies) {
             nparams = numel(p->policies[0].master_weights.shape);
         }
-        printf("CUDA_EVAL env=%s score=%.6f perf=%.6f games=%d params=%ld draw=%.6f\n",
+        printf("CUDA_EVAL env=%s score=%.6f perf=%.6f games=%d params=%ld\n",
             puf_ini_get_str(ini, "base", "env_name"),
-            r.score, r.perf, r.games, nparams, r.draw);
+            r.score, r.perf, r.games, nparams);
         fflush(stdout);
     }
     close_pufferl(p);
@@ -4026,8 +3080,6 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     PUF_CONFIGURE(ini, "train");
 #endif
     int use_selfplay = puf_ini_get(ini, "selfplay", "enabled");
-    bool league = strcmp(puf_ini_get_str(ini, "base", "league"), "None");
-    assert(!(league && use_selfplay) && "base.league replaces selfplay: set selfplay.enabled = 0");
     if (!use_selfplay) {
         puf_ini_put(ini, "vec.num_policies", "1");
         puf_ini_put(ini, "vec.hist_policy_percent", "0");
@@ -4037,18 +3089,14 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             && "selfplay requires vec.num_policies in 2..SELFPLAY_MAX_HIST+1");
         assert(puf_ini_get(ini, "vec", "hist_policy_percent") > 0
             && "selfplay requires vec.hist_policy_percent > 0");
-        // Fixed external banks may differ; rotating pool entries are learner snapshots.
-        bool fixed = strcmp(puf_ini_get_str(ini, "selfplay", "initial_opponents"), "None")
-            && puf_ini_get(ini, "selfplay", "opp_timeout_steps") == 0;
-        if (!fixed) {
-            char hb[32], lb[32];
-            snprintf(hb, sizeof(hb), "%d",
-                (int)puf_ini_get(ini, "policy", "hidden_size"));
-            snprintf(lb, sizeof(lb), "%d",
-                (int)puf_ini_get(ini, "policy", "num_layers"));
-            puf_ini_put(ini, "vec.hist_policy_hidden_size", hb);
-            puf_ini_put(ini, "vec.hist_policy_num_layers", lb);
-        }
+        // Pool opps are this run's checkpoints; hist arch must match policy.
+        char hb[32], lb[32];
+        snprintf(hb, sizeof(hb), "%d",
+            (int)puf_ini_get(ini, "policy", "hidden_size"));
+        snprintf(lb, sizeof(lb), "%d",
+            (int)puf_ini_get(ini, "policy", "num_layers"));
+        puf_ini_put(ini, "vec.hist_policy_hidden_size", hb);
+        puf_ini_put(ini, "vec.hist_policy_num_layers", lb);
         double ladder[SELFPLAY_MAX_LADDER];
         assert((puf_ini_get(ini, "selfplay", "eval_bot_games") <= 0
             || puf_ini_get_list(ini, "selfplay", "eval_bots", ladder,
@@ -4067,27 +3115,12 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     snprintf(log_dir, sizeof(log_dir), "%s/%s",
         puf_ini_get_str(ini, "base", "log_dir"),
         puf_ini_get_str(ini, "base", "env_name"));
-    // Envs that keep their own snapshots as opponents (poker env.league_pool_dir = auto) need this run's checkpoint
-    // directory, which a sweep names per trial; it is published before the envs are created.
-    setenv("PUF_CHECKPOINT_DIR", checkpoint_dir, 1);
     if (ctx->artifact_owner) {
         mkdir_p(checkpoint_dir);
         mkdir_p(log_dir);
     }
-#ifdef PUF_TRAIN_START
-    PUF_TRAIN_START(ini);
-#endif
 
-#ifdef PUF_LIVE_EVAL_INIT
-    PUF_LIVE_EVAL_INIT(ini, ctx->world_size);
-#endif
     PuffeRL* pufferl = create_pufferl(ini, ctx);
-    bool resume = puf_ini_get(ini, "base", "resume") != 0;
-    assert(!(resume && ctx->world_size > 1) && "base.resume is single-process only");
-    char pause_path[4200] = {0};
-    if (ctx->world_size == 1) {
-        snprintf(pause_path, sizeof(pause_path), "%s/PAUSE", checkpoint_dir);
-    }
     char load_buf[4096];
     const char* load_path = puf_checkpoint_path_key(ini,
         "load_model_path", load_buf, sizeof(load_buf));
@@ -4097,58 +3130,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         PUF_LOAD_HOOK(load_path, ini);
 #endif
     }
-    for (int b = 0; b < pufferl->league_size; b++) {
-        if (pufferl->league[b].path[0]) {
-            pufferl_load_policy(pufferl, b, pufferl->league[b].path);
-        }
-        if (pufferl->league[b].reset && !resume) {
-            char path[4200];
-            snprintf(path, sizeof(path), "%s/%s_init.bin", checkpoint_dir, pufferl->league[b].name);
-            puf_save_weights(pufferl->policies[b].master_weights, path);
-        }
-    }
-    unsigned league_rng = puf_ini_get(ini, "selfplay", "seed") + pufferl->hypers.rank;
-    // Magnet starts as the learner's initial weights, a fresh random network
-    // (magnet_path = random, a near-uniform policy), or loaded weights (main learner only)
-    for (int l = 0; l < pufferl->num_learners; l++) {
-        Learner* ln = &pufferl->learners[l];
-        Policy* magnet = &ln->magnet;
-        const char* magnet_path = puf_ini_get_str(ini, "base", "magnet_path");
-        if (ln->hypers.magnet_coef <= 0) {
-            continue;
-        }
-        if (!strcmp(magnet_path, "random")) {
-            ulong seed = pufferl->hypers.seed + 1 + l;
-            weights_init(&magnet->arch, magnet->weights, &seed, pufferl->default_stream);
-            if (USE_BF16) {
-                int n = numel(magnet->param.shape);
-                cast<<<grid_size(n), BLOCK_SIZE, 0, pufferl->default_stream>>>(
-                    magnet->master_weights.data, magnet->param.data, n);
-            }
-        } else if (strcmp(magnet_path, "None") && l == 0) {
-            puf_load_weights_into(magnet->master_weights, magnet->param,
-                pufferl->default_stream, magnet_path);
-        } else {
-            puf_copy(&magnet->param, &pufferl->policies[l].param, pufferl->default_stream);
-            cudaMemcpyAsync(magnet->master_weights.data,
-                pufferl->policies[l].master_weights.data,
-                numel(magnet->master_weights.shape) * sizeof(float),
-                cudaMemcpyDeviceToDevice, pufferl->default_stream);
-        }
-        cudaStreamSynchronize(pufferl->default_stream);
-    }
-
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
         snprintf(initial_checkpoint, sizeof(initial_checkpoint),
             "%s/%016ld.bin", checkpoint_dir, pufferl->global_step);
-        if (!resume) {  // a resumed run keeps the original step-0 snapshot
-            puf_save_weights(pufferl->policies[0].master_weights, initial_checkpoint);
+        puf_save_weights(pufferl, initial_checkpoint);
 #ifdef PUF_CHECKPOINT_HOOK
-            PUF_CHECKPOINT_HOOK(initial_checkpoint, ini);
+        PUF_CHECKPOINT_HOOK(initial_checkpoint, ini);
 #endif
-        }
         selfplay.num_hist = pufferl->num_policies - 1;
         assert(selfplay.num_hist > 0 && selfplay.num_hist <= SELFPLAY_MAX_HIST
             && "selfplay requires num_policies in 2..SELFPLAY_MAX_HIST+1");
@@ -4161,47 +3151,19 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         long current_step = pufferl->global_step * pufferl->hypers.world_size;
 
         selfplay_add_checkpoint(&selfplay, initial_checkpoint);
-        const char* initial = puf_ini_get_str(ini, "selfplay", "initial_opponents");
-        FILE* opponents = NULL;
-        if (strcmp(initial, "None") != 0) {
-            opponents = fopen(initial, "r");
-            assert(opponents && "cannot open selfplay.initial_opponents");
-        }
         for (int s = 0; s < selfplay.num_hist; s++) {
             SelfplayHist* hist = &selfplay.hist[s];
             hist->policy_idx = s + 1;
-            char path[SELFPLAY_PATH_MAX];
-            if (opponents) {
-                assert(fgets(path, sizeof(path), opponents) && "one path required per frozen bank");
-                path[strcspn(path, "\r\n")] = 0;
-                assert(path[0]);
-            }
-            snprintf(hist->path, sizeof(hist->path), "%s", opponents ? path : selfplay_sample(&selfplay));
-            pufferl_load_policy(pufferl, hist->policy_idx, hist->path);
+            pufferl_load_policy(pufferl, hist->policy_idx, selfplay_sample(&selfplay));
             hist->opp_started_step = current_step;
         }
-        if (opponents) {
-            assert(fgetc(opponents) == EOF && "too many paths in selfplay.initial_opponents");
-            fclose(opponents);
-        }
     }
 
-    if (resume) {
-        for (int l = 0; l < pufferl->num_learners; l++) {
-            if (pufferl->learners[l].icm) {
-                fprintf(stderr, "base.resume: not with train.icm (the curiosity module and its value head are not "
-                    "saved, so a resumed run would silently start new ones)\n");
-                exit(1);
-            }
-        }
-        puf_state_load(pufferl, &selfplay, checkpoint_dir, &league_rng);
-    }
-
+    long total_timesteps = puf_ini_get(ini, "train", "total_timesteps");
     long batch_size = puf_ini_get(ini, "vec", "total_agents") *
         puf_ini_get(ini, "train", "horizon");
-    long learner_agents = (long)pufferl->vec->policy_layout[1] * pufferl->hypers.num_buffers;
-    long train_epochs = puf_train_epochs(ini, puf_ini_get(ini, "vec", "total_agents"),
-        learner_agents, ctx->world_size);
+    long local_timesteps = total_timesteps / ctx->world_size;
+    long train_epochs = local_timesteps / batch_size;
     long checkpoint_interval = puf_ini_get(ini, "base", "checkpoint_interval");
     char target_key[128];
     sweep_metric_key(ini, target_key, sizeof(target_key));
@@ -4212,8 +3174,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     TrainResult result = {0};
     char final_checkpoint[4096] = {0};
 
-    bool paused = false;
-    for (long epoch = pufferl->epoch; epoch < train_epochs; epoch++) {
+    for (long epoch = 0; epoch < train_epochs; epoch++) {
         if (pufferl->hypers.async) {
             // Cleanba 2-slot: warmup fills slot 0; then collect into write
             // while training the other slot (exactly one epoch old).
@@ -4249,37 +3210,13 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             train_impl(pufferl, NULL);
         }
 
-        bool stop_training = false;
-#ifdef PUF_TRAIN_STOP
-        stop_training = PUF_TRAIN_STOP();
-#endif
-        if (pause_path[0] && access(pause_path, F_OK) == 0) {
-            paused = stop_training = true;
-        }
-        bool live_eval_due = false;
-#ifdef PUF_LIVE_EVAL_DUE
-        live_eval_due = PUF_LIVE_EVAL_DUE(epoch + 1, train_epochs, batch_size);
-#endif
-        bool regular_checkpoint = stop_training || epoch == train_epochs - 1 || (checkpoint_interval > 0
-                && (epoch + 1) % checkpoint_interval == 0);
         char saved_checkpoint[4096] = {0};
-        if (regular_checkpoint || live_eval_due) {
+        if (epoch == train_epochs - 1 || (checkpoint_interval > 0
+                && (epoch + 1) % checkpoint_interval == 0)) {
             snprintf(saved_checkpoint, sizeof(saved_checkpoint),
                 "%s/%016ld.bin", checkpoint_dir, pufferl->global_step);
             if (ctx->artifact_owner || use_selfplay) {
-                // The main learner keeps the plain name; other learners are NAME_STEP.bin.
-                for (int l = 0; l < pufferl->num_learners; l++) {
-                    char path[4200];
-                    league_checkpoint_path(pufferl, l, checkpoint_dir, path, sizeof(path));
-                    puf_save_weights(pufferl->policies[l].master_weights, path);
-                    if (pufferl->league && regular_checkpoint) {
-                        league_pool_add(pufferl, l, path);
-                    }
-                    if (pufferl->learners[l].hypers.magnet_coef > 0) {
-                        strcat(path, ".magnet");
-                        puf_save_weights(pufferl->learners[l].magnet.master_weights, path);
-                    }
-                }
+                puf_save_weights(pufferl, saved_checkpoint);
 #ifdef PUF_CHECKPOINT_HOOK
                 PUF_CHECKPOINT_HOOK(saved_checkpoint, ini);
 #endif
@@ -4289,7 +3226,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                     "%s", saved_checkpoint);
             }
         }
-        if (use_selfplay && saved_checkpoint[0] && regular_checkpoint) {
+        if (use_selfplay && saved_checkpoint[0]) {
             selfplay_add_checkpoint(&selfplay, saved_checkpoint);
         }
 
@@ -4299,15 +3236,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             for (int s = 0; s < selfplay.num_hist; s++) {
                 SelfplayHist* hist = &selfplay.hist[s];
                 if (step - hist->opp_started_step >= selfplay.opp_timeout_steps) {
-                    snprintf(hist->path, sizeof(hist->path), "%s", selfplay_sample(&selfplay));
-                    pufferl_load_policy(pufferl, hist->policy_idx, hist->path);
+                    pufferl_load_policy(pufferl, hist->policy_idx,
+                        selfplay_sample(&selfplay));
                     hist->opp_started_step = step;
                 }
             }
         }
 
-        if (!live_eval_due && last_log.size && wall_clock()
-                < pufferl->last_log_time + 0.6 && epoch < train_epochs - 1 && !stop_training) {
+        if (last_log.size && wall_clock()
+                < pufferl->last_log_time + 0.6 && epoch < train_epochs - 1) {
             continue;
         }
 
@@ -4322,38 +3259,21 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
 
         dict_set(&new_log, "SPS", sps);
         dict_set(&new_log, "agent_steps", (double)global_step * pufferl->hypers.world_size);
-        dict_set(&new_log, "learner_steps", (double)global_step * pufferl->hypers.world_size
-            * learner_agents / puf_ini_get(ini, "vec", "total_agents"));
         dict_set(&new_log, "uptime", now - pufferl->start_time);
         dict_set(&new_log, "epoch", (double)pufferl->epoch);
 
         vec_log(pufferl->vec, &new_log, 1);
-        if (pufferl->league) {
-            league_step(pufferl, &new_log, checkpoint_dir, &league_rng);
-        }
 
-        // Main learner: plain keys; other learners: NAME/KEY and learner_steps/NAME.
-        for (int l = 0; l < pufferl->num_learners; l++) {
-            float losses_host[NUM_LOSSES];
-            cudaMemcpy(losses_host, pufferl->learners[l].losses, sizeof(losses_host),
-                cudaMemcpyDeviceToHost);
-            float inv_n = losses_host[LOSS_N] > 0 ? 1.0f / losses_host[LOSS_N] : 0.0f;
-            for (int i = 0; i < LOSS_N; i++) {
-                char key[128];
-                snprintf(key, sizeof(key), "%s%s%s", l ? pufferl->league[l].name : "",
-                    l ? "/" : "", LOSS_NAMES[i]);
-                dict_set(&new_log, key, losses_host[i] * inv_n);
-            }
-            cudaMemset(pufferl->learners[l].losses, 0, NUM_LOSSES * sizeof(float));
-            if (pufferl->learners[l].icm) {
-                icm_log(pufferl->learners[l].icm, &new_log, l ? pufferl->league[l].name : "");
-            }
-            if (l) {
-                char key[128];
-                snprintf(key, sizeof(key), "learner_steps/%s", pufferl->league[l].name);
-                dict_set(&new_log, key, (double)global_step * pufferl->hypers.world_size
-                    * pufferl->learners[l].rows / pufferl->hypers.total_agents);
-            }
+        float losses_host[NUM_LOSSES];
+        cudaMemcpy(losses_host, pufferl->losses, sizeof(losses_host),
+            cudaMemcpyDeviceToHost);
+        float inv_n = losses_host[LOSS_N] > 0 ? 1.0f / losses_host[LOSS_N] : 0.0f;
+        for (int i = 0; i < LOSS_N; i++) {
+            dict_set(&new_log, LOSS_NAMES[i], losses_host[i] * inv_n);
+        }
+        cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
+        if (pufferl->rnd) {
+            rnd_log(pufferl->rnd, &new_log);
         }
 
         log_util(pufferl, &new_log);
@@ -4370,31 +3290,12 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         }
         dict_set(&new_log, "perf/train", train_total);
         memset(pufferl->profile.accum, 0, sizeof(pufferl->profile.accum));
-#ifdef PUF_TRAIN_LOG
-        PUF_TRAIN_LOG(&new_log);
-#endif
 
         if (use_selfplay) {
             dict_set(&new_log, "pool/size", selfplay.pool_size);
             dict_set(&new_log, "pool/num_hist", selfplay.num_hist);
             dict_set(&new_log, "pool/num_policies", pufferl->num_policies);
         }
-#ifdef PUF_LIVE_EVAL_BEGIN
-        if (ctx->artifact_owner && live_eval_due && saved_checkpoint[0]) {
-            PUF_LIVE_EVAL_BEGIN(saved_checkpoint, global_step, epoch + 1);
-            int evaluating;
-            do {
-                evaluating = PUF_LIVE_EVAL_POLL();
-                PUF_LIVE_EVAL_LOG(&new_log);
-                dict_set(&new_log, "uptime", wall_clock() - pufferl->start_time);
-                puf_dashboard_print(ini, pufferl, &new_log, (int)pufferl->epoch);
-                if (evaluating) usleep(250000);
-            } while (evaluating);
-            // Count evaluation in uptime, not optimizer throughput.
-            pufferl->last_log_time = wall_clock();
-        }
-        PUF_LIVE_EVAL_LOG(&new_log);
-#endif
         // n=0 logs omit env/*; keep last complete-episode snapshot.
         int episodes = dict_get(&new_log, "env/n") > 0;
         if (ctx->artifact_owner) {
@@ -4402,9 +3303,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         }
         result.cost = dict_get(&new_log, "uptime");
         result.steps = dict_get(&new_log, "agent_steps");
-        result.learner_steps = dict_get(&new_log, "learner_steps");
-        result.minibatch_size = pufferl->hypers.minibatch_size;
-        if (episodes || !last_log.size || live_eval_due) {
+        if (episodes || !last_log.size) {
             dict_clear(&last_log);
             dict_copy(&last_log, &new_log);
         } else {
@@ -4412,31 +3311,17 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_set(&last_log, "agent_steps", result.steps);
         }
         // Wait until the objective appears; do not treat negative values as missing.
-        if ((episodes || live_eval_due) && dict_find(&new_log, target_key)) {
+        if (episodes && dict_find(&new_log, target_key)) {
             puf_log_history_add(&log_history, &last_log);
         }
         dict_clear(&new_log);
-        if (stop_training) break;
-    }
-    if (paused) {
-        // State, not results: the end-of-run evals and metrics wait for the resumed run.
-        puf_state_save(pufferl, &selfplay, checkpoint_dir, league_rng);
-        unlink(pause_path);
-        printf("Paused at epoch %ld, %ld agent steps: %s/state (continue with --base.resume=1)\n",
-            pufferl->epoch, pufferl->global_step, checkpoint_dir);
-        free(selfplay.pool);
-        return result;
     }
 
     // TrainResult curve: bin-mean over log_history (same as artifact metrics).
     DictItem* target = dict_find(&last_log, target_key);
     result.score = target ? (float)target->value : 0;
 
-    // selfplay.eval_bot_mirror = 1: the bot ladder also scores pure mirror self-play (selfplay.enabled = 0: one
-    // policy, no past versions). Default 0 keeps the ladder to selfplay / league runs only, as upstream.
-    long bot_games = use_selfplay || league || puf_ini_get(ini, "selfplay", "eval_bot_mirror") > 0
-        ? puf_ini_get(ini, "selfplay", "eval_bot_games") : 0;
-    int points = use_selfplay || league || bot_games > 0 ? 1 : puf_ini_get(ini, "sweep", "downsample");
+    int points = use_selfplay ? 1 : puf_ini_get(ini, "sweep", "downsample");
     assert(points >= 1 && points <= TRAIN_RESULT_MAX_POINTS
         && "sweep.downsample must be in [1, TRAIN_RESULT_MAX_POINTS]");
     result.points = points;
@@ -4464,9 +3349,10 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         result.step_points[points - 1] = result.steps;
     }
 
+    long bot_games = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_bot_games") : 0;
     int max_opp = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_pool_size") : 0;
     long pool_games = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_games") : 0;
-    int bot_ladder = bot_games > 0 && final_checkpoint[0];
+    int bot_ladder = use_selfplay && bot_games > 0 && final_checkpoint[0];
     int pool_eval = !bot_ladder && use_selfplay && max_opp > 0
         && pool_games > 0 && final_checkpoint[0];
     long eval_episodes = puf_ini_get(ini, "base", "eval_episodes");
@@ -4538,50 +3424,29 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         double ladder[SELFPLAY_MAX_LADDER];
         int rungs = puf_ini_get_list(ini, "selfplay", "eval_bots", ladder,
             SELFPLAY_MAX_LADDER);
-        // eval_bot_magnet = 1 (2026-11-18): also score the EMAgnet copy saved
-        // beside the final checkpoint (<final>.magnet) on the same ladder; the
-        // trial's score is the better of the two, since that is the one a run
-        // would ship. 0 (default) = the policy only, as before.
-        char magnet_ckpt[4096 + 8];
-        snprintf(magnet_ckpt, sizeof(magnet_ckpt), "%s.magnet", final_checkpoint);
-        int n_ckpt = puf_ini_get(ini, "selfplay", "eval_bot_magnet") > 0
-            && access(magnet_ckpt, R_OK) == 0 ? 2 : 1;
-        float ladder_perf[2] = {0, 0};
-        // One PuffeRL for the whole ladder and both checkpoints. close_pufferl
-        // frees nothing, so a trainer per rung (or per checkpoint: OOM on 16 GB
-        // after a 1024x2 trial) is a leak. Swap bot_policy / weights and restart.
-        // Async rollouts copy param -> actor_param every rollout, so reloaded
-        // weights are the ones that play.
+        // One PuffeRL for the whole ladder. close_pufferl frees nothing, so a
+        // trainer per rung is a leak. Swap bot_policy and restart instead.
         PuffeRL* ep = eval_make(ini, ctx, EVAL_SCORE, 0);
-        for (int c = 0; c < n_ckpt; c++) {
-            if (c == 1) pufferl_load_policy(ep, 0, magnet_ckpt);
-            float sum = 0;
-            for (int i = 0; i < rungs; i++) {
-                if (PUF_BACKEND != PUF_GPU) {
-                    for (int e = 0; e < ep->vec->size; e++) {
-                        puf_set_bot_policy(&ep->vec->envs[e], (int)ladder[i]);
-                    }
+        float sum = 0;
+        for (int i = 0; i < rungs; i++) {
+            if (PUF_BACKEND != PUF_GPU) {
+                for (int e = 0; e < ep->vec->size; e++) {
+                    puf_set_bot_policy(&ep->vec->envs[e], (int)ladder[i]);
                 }
-                env_restart(ep);
-                EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 0, 0, bot_games, NULL, 0);
-                sum += r.perf;
-                printf("bot_eval%s policy=%d games=%d perf=%.4f\n", c ? " magnet" : "",
-                    (int)ladder[i], r.games, r.perf);
             }
-            ladder_perf[c] = sum / rungs;
+            env_restart(ep);
+            EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 0, 0, bot_games, NULL, 0);
+            sum += r.perf;
+            printf("bot_eval policy=%d games=%d perf=%.4f\n",
+                (int)ladder[i], r.games, r.perf);
         }
         close_pufferl(ep);
-        float best = n_ckpt == 2 && ladder_perf[1] > ladder_perf[0] ? ladder_perf[1] : ladder_perf[0];
-        result.score = result.scores[0] = best;
+        result.score = result.scores[0] = sum / rungs;
         result.points = 1;
         result.costs[0] = result.cost;
         result.step_points[0] = result.steps;
         dict_set(&last_log, "selfplay/bot_ladder_perf", result.score);
-        dict_set(&last_log, "selfplay/bot_ladder_perf_policy", ladder_perf[0]);
-        if (n_ckpt == 2) dict_set(&last_log, "selfplay/bot_ladder_perf_magnet", ladder_perf[1]);
-        if (n_ckpt == 2) printf("bot_eval mean_perf=%.4f (policy %.4f, magnet %.4f)\n", result.score,
-            ladder_perf[0], ladder_perf[1]);
-        else printf("bot_eval mean_perf=%.4f\n", result.score);
+        printf("bot_eval mean_perf=%.4f\n", result.score);
     } else if (pool_eval && ctx->artifact_owner) {
         puf_ini_put(ini, "base.load_model_path", final_checkpoint);
         TrainContext eval_ctx = {.world_size = 1, .artifact_owner = 1};
@@ -4609,20 +3474,6 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             printf("selfplay_eval mean_score=%.4f n=%d\n", result.score, n_opp);
         }
     }
-
-#ifdef PUF_POST_TRAIN_EVAL
-    if (ctx->artifact_owner && final_checkpoint[0]) {
-        double started = wall_clock();
-        float score;
-        if (PUF_POST_TRAIN_EVAL(ini, final_checkpoint, log_path, &last_log, &score)) {
-            result.cost += wall_clock() - started;
-            result.score = result.scores[0] = score;
-            points = result.points = 1;
-            result.costs[0] = result.cost;
-            result.step_points[0] = result.steps;
-        }
-    }
-#endif
 
     if (ctx->artifact_owner) {
         assert(log_history.size == 0 || dict_find(&last_log, target_key));
@@ -4770,7 +3621,7 @@ int main(int argc, char** argv) {
     setbuf(stderr, NULL);
     if (argc < 2) {
         fprintf(stderr,
-            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--config FILE.ini] [--headless|--render] [--section.key=value ...]\n",
+            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--headless] [--section.key=value ...]\n",
             argv[0]);
         exit(1);
     }
@@ -4788,16 +3639,11 @@ int main(int argc, char** argv) {
         model = argv[argi++];
     }
     int headless = 0;
-    int explicit_render = 0;
     char* ini_argv[argc > 0 ? (size_t)argc : 1];
     int ini_argc = 0;
     for (int i = argi; i < argc; i++) {
         if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
-            continue;
-        }
-        if (strcmp(argv[i], "--render") == 0) {
-            explicit_render = 1;
             continue;
         }
         ini_argv[ini_argc++] = argv[i];
@@ -4809,25 +3655,12 @@ int main(int argc, char** argv) {
     }
     TrainContext ctx = {.world_size = 1, .artifact_owner = 1};
     int render = !headless;
-    int status = 0;
-#ifdef PUF_EXACT_EVAL
-    if (!strcmp(mode, "eval")) render = explicit_render && !headless;
-    if ((!strcmp(mode, "eval") || !strcmp(mode, "match")) && render
-            && puf_ini_get(&ini, "base", "eval_episodes") <= 0)
-        puf_ini_put(&ini, "base.eval_episodes", "8192");
-#else
-    (void)explicit_render;
-#endif
 
     if (strcmp(mode, "train") == 0) {
         launch_train(&ini);
     } else if (strcmp(mode, "sweep") == 0) {
         run_sweep(&ini, argv[0]);
     } else if (strcmp(mode, "eval") == 0) {
-#ifdef PUF_EXACT_EVAL
-        if (!render) status = PUF_EXACT_EVAL(&ini, ini_argc, ini_argv);
-        else
-#endif
         run_eval(&ini, &ctx, EVAL_SCORE, 1, render);
     } else if (strcmp(mode, "match") == 0) {
         run_eval(&ini, &ctx, EVAL_MATCH, 1, render);
@@ -4836,6 +3669,6 @@ int main(int argc, char** argv) {
     }
 
     puf_ini_free(&ini);
-    return status;
+    return 0;
 }
 #endif

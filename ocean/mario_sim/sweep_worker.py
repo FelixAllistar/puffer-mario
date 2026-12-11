@@ -23,9 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 RESULT = struct.Struct('=fff i 192f')
 assert RESULT.size == 784
 STOP = False
-SCORE_VERSION = 2
-POOL_SCORE_VERSION = 3   # pool trials: level clear rate only, never compared with version 2 rows
-FPG_DEPTHS = (3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 425)
+SCORE_VERSION = 3
+POOL_SCORE_VERSION = 3   # 32-level clear rate (clears / attempts over all 32 stage panels)
 
 
 def options(arguments):
@@ -36,53 +35,39 @@ def config_for(settings, level=False):
     config = configparser.ConfigParser(interpolation=None)
     for key, value in settings.items():
         section, key = key.rsplit('.', 1)
-        if section not in ('env', 'game', 'fpg', 'policy'):
+        if section not in ('env', 'game', 'policy'):
             continue
         if not config.has_section(section):
             config.add_section(section)
         config[section][key] = value
+    if not config.has_section('game'):
+        config.add_section('game')
     if level:
-        if not config.has_section('game'):
-            config.add_section('game')
         config['game']['practice_max_frames'] = '6000'
-    else:
-        if not config.has_section('fpg'):
-            config.add_section('fpg')
-        config['fpg']['max_frames'] = '1800'
+    elif 'max_frames' not in config['game']:
+        config['game']['max_frames'] = '108000'
     text = io.StringIO()
     config.write(text)
     return text.getvalue()
 
 
 def is_pool(settings):
-    """A start-state pool trial (reports/mario_sim/pool_20261119): env.mode = game and game.pool = 1."""
-    return settings.get('env.mode') == 'game' and float(settings.get('game.pool', '0')) == 1
+    """A start-state pool trial: env.mode = game (default) and game.pool = 1."""
+    return settings.get('env.mode', 'game') == 'game' and float(settings.get('game.pool', '0')) == 1
 
 
 def score_version(settings):
-    return POOL_SCORE_VERSION if is_pool(settings) else SCORE_VERSION
+    return POOL_SCORE_VERSION
 
 
 def evaluation_panels(settings):
-    attempts = int(float(settings['sweep.eval_level_episodes']))
-    panels = [(f'level_{stage//4+1}_{stage%4+1}', attempts,
-               f'level:{stage//4+1}-{stage%4+1}', 0, 'clear', 0) for stage in range(32)]
-    if is_pool(settings):
-        return panels   # pool trials: only the 32 level panels
-    fpg = int(float(settings['sweep.eval_fpg_episodes']))
-    panels += [(f'fpg_{depth}', fpg, 'build/mario_sim/fpg/curriculum', depth, 'fpg', 0)
-               for depth in FPG_DEPTHS]
-    panels += [('new_game_1_1', attempts, 'new-game', 0, 'clear', 0)]
-    # One continuing game from each of the original 32 natural stage starts.
-    panels += [(f'game_{first:02d}', 4, 'all-stages', 0, 'game', first)
-               for first in range(0, 32, 4)]
-    return panels
+    attempts = int(float(settings.get('sweep.eval_level_episodes', '32')))
+    return [(f'level_{stage//4+1}_{stage%4+1}', attempts,
+             f'level:{stage//4+1}-{stage%4+1}', 0, 'clear', 0) for stage in range(32)]
 
 
-def score_panels(panels, pool=False):
-    """Use fixed ROM outcomes, including bounded signals before the first clear.
-
-    pool: score a pool trial on the 32 level panels alone (score version 3)."""
+def score_panels(panels, pool=True):
+    """Score fixed ROM evaluation across all 32 levels."""
     def success_rate(names):
         selected = [panels[name] for name in names]
         attempts = sum(p['episodes_requested'] for p in selected)
@@ -94,29 +79,9 @@ def score_panels(panels, pool=False):
         return rate
 
     clear_rate = success_rate(f'level_{s//4+1}_{s%4+1}' for s in range(32))
-    if pool:
-        return {'score_version': POOL_SCORE_VERSION, 'score': clear_rate,
-                'level_clear_rate': clear_rate, 'game_progress_rate': 0,
-                'fpg_clear_rate': 0, 'fpg_long_clear_rate': 0, 'legacy_clear_only_score': 0,
-                'objective': 'all-32-level clear rate (pool sweep: clears / attempts over the 32 level panels)'}
-    fpg_rate = sum(success_rate([f'fpg_{depth}']) for depth in FPG_DEPTHS) / len(FPG_DEPTHS)
-    long_fpg_rate = sum(success_rate([f'fpg_{depth}']) for depth in (96, 256, 425)) / 3
-    games = [panels[f'game_{first:02d}'] for first in range(0, 32, 4)]
-    for panel in games:
-        fraction = panel['mean_progress_fraction']
-        if not math.isfinite(fraction) or not 0 <= fraction <= 1:
-            raise ValueError('invalid bounded ROM progress')
-    # sim2rom caps each episode at 3400 novel pixels before averaging. Its
-    # frontiers persist across lives; revisits and pipe teleports earn no pixels.
-    progress_rate = sum(p['mean_progress_fraction'] * p['episodes_requested'] for p in games) \
-                    / sum(p['episodes_requested'] for p in games)
-    return {'score_version': SCORE_VERSION,
-            'score': .50*clear_rate + .25*progress_rate + .25*fpg_rate,
-            'level_clear_rate': clear_rate, 'game_progress_rate': progress_rate,
-            'fpg_clear_rate': fpg_rate, 'fpg_long_clear_rate': long_fpg_rate,
-            'legacy_clear_only_score': .75*clear_rate + .25*long_fpg_rate,
-            'objective': '0.50 * all-32-level clear rate + 0.25 * bounded continuing-game progress '
-                         '+ 0.25 * mean FPG success over all 17 fixed depths'}
+    return {'score_version': POOL_SCORE_VERSION, 'score': clear_rate,
+            'level_clear_rate': clear_rate, 'game_progress_rate': 0,
+            'objective': 'all-32-level clear rate (clears / attempts over the 32 level panels)'}
 
 
 def valid_panel(summary, test, settings):
@@ -125,7 +90,7 @@ def valid_panel(summary, test, settings):
     valid = (summary.get('passed') and summary.get('mismatches') == 0
              and summary.get('episodes_completed') == episodes
              and summary.get('episodes_requested') == episodes
-             and summary.get('seed') == int(float(settings['sweep.eval_seed']))
+             and summary.get('seed') == int(float(settings.get('sweep.eval_seed', '137')))
              and summary.get('first_episode') == first
              and summary.get('reference_frames') == depth
              and summary.get('objective') == expected_objective
@@ -145,7 +110,7 @@ def fixed_evaluation(checkpoint, settings, output):
     if result_path.exists():
         previous = json.loads(result_path.read_text())
         if (previous.get('checkpoint') == str(checkpoint)
-                and previous.get('seed') == int(float(settings['sweep.eval_seed']))
+                and previous.get('seed') == int(float(settings.get('sweep.eval_seed', '137')))
                 and (output / 'evaluation.ini').exists() and (output / 'levels.ini').exists()
                 and (output / 'evaluation.ini').read_text() == config_for(settings)
                 and (output / 'levels.ini').read_text() == config_for(settings, level=True)):
@@ -157,9 +122,9 @@ def fixed_evaluation(checkpoint, settings, output):
     (output / 'evaluation.ini').write_text(config_for(settings))
     (output / 'levels.ini').write_text(config_for(settings, level=True))
     binary = ROOT / 'build/mario_sim/fpg/sim2rom'
-    seed = int(float(settings['sweep.eval_seed']))
+    seed = int(float(settings.get('sweep.eval_seed', '137')))
     started = time.monotonic()
-    deadline = started + float(settings['sweep.eval_timeout'])
+    deadline = started + float(settings.get('sweep.eval_timeout', '3600'))
 
     def panel(test):
         name, episodes, selector, depth, objective, first = test
@@ -175,7 +140,7 @@ def fixed_evaluation(checkpoint, settings, output):
         with (output / f'{name}.log').open('w') as log:
             subprocess.run(command, cwd=ROOT, env={**os.environ, 'OMP_NUM_THREADS': '1'},
                            stdout=log, stderr=subprocess.STDOUT, check=True,
-                           timeout=min(remaining, float(settings['sweep.eval_panel_timeout'])))
+                           timeout=min(remaining, float(settings.get('sweep.eval_panel_timeout', '600'))))
         summary = json.loads((directory / 'summary.json').read_text())
         if not valid_panel(summary, test, settings):
             raise RuntimeError(f'invalid ROM evaluation: {name}')
@@ -184,7 +149,7 @@ def fixed_evaluation(checkpoint, settings, output):
         (directory / 'trajectories.csv').unlink(missing_ok=True)
         return name, summary
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=int(float(settings['sweep.eval_workers']))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=int(float(settings.get('sweep.eval_workers', '8')))) as pool:
         panels = dict(pool.map(panel, evaluation_panels(settings)))
     additional_seconds = time.monotonic()-started
     result = {**score_panels(panels, is_pool(settings)), 'seconds': additional_seconds,
@@ -396,8 +361,7 @@ def train_worker(settings):
                 log.write(f'\nenv/fixed_eval_score = {result["score"]:.12g}\n')
             prune_checkpoints(checkpoint_dir, keep, pool)
             print(f'[Mario sweep] {run}: score={result["score"]:.4f} '
-                  f'levels={result["level_clear_rate"]:.1%} progress={result["game_progress_rate"]:.1%} '
-                  f'FPG={result["fpg_clear_rate"]:.1%} '
+                  f'levels={result["level_clear_rate"]:.1%} '
                   f'steps={steps:,.0f} ({reason})', file=sys.stderr, flush=True)
             values = [0.0]*192
             values[0], values[64], values[128] = result['score'], cost, steps

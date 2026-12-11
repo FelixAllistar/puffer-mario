@@ -2039,10 +2039,6 @@ static void fpt_archive_rekey(SmbTeacherHost& t) {
 }
 static void fpt_archive_adapt(SmbTeacherHost& t) {
     const size_t first=t.pool_start_first+32,grouped=t.groups.size()-first,count=t.cells.size();
-    auto rate=[&](size_t i,double* fast) {
-        if(i>=grouped||t.groups[first+i].attempts<(uint64_t)t.archive_split_attempts)return false;
-        double slow;teacher_rates(t.groups[first+i],t.params,fast,&slow);return true;
-    };
     auto fresh=[&](size_t i){fpt_archive_fresh(t,i);};
     // Slot reuse: a slot taken in this pass (by a split's child) still has the old cell's group statistics.
     auto pending=[&](size_t i){return t.archive_reuse&&i<t.archive_rekey_flag.size()&&t.archive_rekey_flag[i];};
@@ -2072,14 +2068,13 @@ static void fpt_archive_adapt(SmbTeacherHost& t) {
     for(size_t i=0;i<count;i++) {
         SmbArchiveCell& p=*t.cells[i];if(p.status!=SMB_CELL_SPLIT)continue;
         if(!critic&&stage_stuck(p.stage))continue;
-        int64_t kids[4];int live=0,high=0,low=0;bool ok=true;double lo=0,hi=0;
+        int64_t kids[4];int live=0;bool ok=true;double lo=0,hi=0;
         for(int q=0;q<4&&ok;q++) {
-            kids[q]=child(p,q);if(kids[q]<0)continue;const auto& c=*t.cells[kids[q]];double fast;
+            kids[q]=child(p,q);if(kids[q]<0)continue;const auto& c=*t.cells[kids[q]];
             if(c.status==SMB_CELL_SPLIT)ok=false;
             else if(critic){double m;if(c.status==SMB_CELL_ACTIVE&&mean_value(c,&m)){lo=live?std::min(lo,m):m;hi=live?std::max(hi,m):m;live++;}}
             else if(c.status==SMB_CELL_ACTIVE&&c.filled){double cn,cw;local((size_t)kids[q],&cn,&cw);if(cn<30)ok=false;else live++;}
         }
-        (void)high;(void)low;
         if(critic){if(!ok||live<2||!(hi-lo<gap/2))continue;}
         else {
             if(!ok||live<2)continue;

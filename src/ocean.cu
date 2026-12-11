@@ -18,15 +18,15 @@ void puf_normal_init(Prec* dst, float std, ulong seed, cudaStream_t stream) {
 }
 
 #include "../ocean/mario_sim/encoder.cu"
-#include "../ocean/mario_sim/icm_features.cu"
+#include "../ocean/mario_sim/rnd_features.cu"
 
-// train.icm input features for this env (src/icm.cu).
-static int custom_icm_input_size(int obs_size) { return fpt_icm_input_size(obs_size); }
-static void custom_icm_features(float* x, const precision_t* obs, int n, cudaStream_t stream) {
-    fpt_icm_features(x, obs, n, stream);
+// train.rnd input features for this env (src/rnd.cu).
+static int custom_rnd_input_size(int obs_size) { return fpt_rnd_input_size(obs_size); }
+static void custom_rnd_features(float* x, const precision_t* obs, int n, cudaStream_t stream) {
+    fpt_rnd_features(x, obs, n, stream);
 }
 
-// Override encoder vtable when this env has a custom net. No-op otherwise.
+// Override encoder vtable when this env has a custom net.
 static void create_custom_encoder(Encoder* enc) {
     create_fpt_encoder(enc);
 }

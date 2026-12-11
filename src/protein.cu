@@ -724,15 +724,6 @@ static void sobol_fallback(ProteinSweep *sw, float *out, int is_fixed_cost,
     }
 }
 
-// History stores observations rather than RNG state. At least consume the
-// initial random prefix on resume so it does not repeat the same seed trials.
-static void protein_sweep_restore_suggestions(ProteinSweep *sw, int suggested) {
-    int prefix = suggested < sw->num_random_samples ? suggested : sw->num_random_samples;
-    for (int i = 0; i < prefix; i++)
-        sobol_fallback(sw, sw->h_cands, 0, NAN);
-    sw->suggestion_idx = suggested;
-}
-
 // KD Tree near-duplicate filter
 typedef struct {
     const float *X;

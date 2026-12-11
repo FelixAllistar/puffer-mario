@@ -43,7 +43,6 @@ struct EncoderActivations {
 
 struct Decoder {
     forward_fn forward;
-    void (*bind_observation)(void* activations, Prec observation);
     decoder_backward_fn backward;
     init_weights_fn init_weights;
     reg_params_fn reg_params;
@@ -75,7 +74,6 @@ struct Network {
     reg_rollout_fn reg_rollout;
     create_weights_fn create_weights;
     int hidden, num_layers, horizon;
-    size_t activation_size;
 };
 
 // Side-stream dW (mm_tn) overlaps dX (mm_nn) on main during linear bwd.
@@ -934,13 +932,10 @@ Prec arch_forward(Arch* p, Weights& w, Activations& activations,
         w.encoder, activations.encoder, obs, stream);
     Prec h = p->network.forward(
         w.network, enc_out, state, activations.network, stream);
-    if (p->decoder.bind_observation) {
-        p->decoder.bind_observation(activations.decoder, obs);
-    }
     return p->decoder.forward(w.decoder, activations.decoder, h, stream);
 }
 
-// An extra linear value head on the trunk output (train.icm's intrinsic value): grad_h[i, j] += g[i] w[j].
+// Extra linear value head on trunk output (train.rnd's intrinsic value): grad_h[i, j] += g[i] * w[j].
 __global__ void add_head_grad(precision_t* grad_h, const float* g, const float* w, long n, int H) {
     long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -971,7 +966,7 @@ Activations arch_reg_train(Arch* p, Weights& w,
     Activations a;
     a.encoder = calloc(1, p->encoder.activation_size);
     a.decoder = calloc(1, p->decoder.activation_size);
-    a.network = calloc(1, p->network.activation_size);
+    a.network = calloc(1, sizeof(MinGRUActivations));
     p->encoder.reg_train(w.encoder, a.encoder, acts, grads, B_TT);
     p->decoder.reg_train(w.decoder, a.decoder, acts, grads, B_TT);
     p->network.reg_train(w.network, a.network, acts, grads, B_TT);
@@ -983,7 +978,7 @@ Activations arch_reg_rollout(Arch* p, Weights& w,
     Activations a;
     a.encoder = calloc(1, p->encoder.activation_size);
     a.decoder = calloc(1, p->decoder.activation_size);
-    a.network = calloc(1, p->network.activation_size);
+    a.network = calloc(1, sizeof(MinGRUActivations));
     p->encoder.reg_rollout(w.encoder, a.encoder, acts, B_inf);
     p->decoder.reg_rollout(w.decoder, a.decoder, acts, B_inf);
     p->network.reg_rollout(w.network, a.network, acts, B_inf);
@@ -1057,7 +1052,6 @@ Arch build_arch(int input_size, int hidden_size,
         .hidden = hidden_size,
         .num_layers = num_layers,
         .horizon = horizon,
-        .activation_size = sizeof(MinGRUActivations),
     };
     return Arch{
         .encoder = encoder, .decoder = decoder, .network = network,
@@ -1252,7 +1246,7 @@ struct TrainGraph {
     Prec mb_state;       // view into train_state (L, A, H); read with agent_off
     Prec mb_obs;         // view (B, T, input_size)
     Float mb_actions;    // view (B, T, num_atns)
-    LogProb mb_logprobs; // view (B, T)
+    Prec mb_logprobs;    // view (B, T)
     Prec mb_terminals;   // view (B, T)
     Prec mb_rewards;     // view (B, T)
     Prec mb_advantages;  // scratch
@@ -1297,8 +1291,8 @@ __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logst
 enum LossIdx {
     LOSS_PG = 0, LOSS_VF = 1, LOSS_ENT = 2, LOSS_TOTAL = 3,
     LOSS_OLD_APPROX_KL = 4, LOSS_APPROX_KL = 5, LOSS_CLIPFRAC = 6,
-    LOSS_IMP = 7, LOSS_MAGNET = 8,
-    LOSS_N = 9, NUM_LOSSES = 10,
+    LOSS_IMP = 7,
+    LOSS_N = 8, NUM_LOSSES = 9,
 };
 
 constexpr int PPO_THREADS = 256;
@@ -1329,7 +1323,7 @@ constexpr int PPO_MAX_HEAD_A = ppo_max_head_classes();
 struct PPOGraphArgs {
     precision_t* imp;
     const float* actions;
-    const logprob_t* old_logprobs;
+    const precision_t* old_logprobs;
     const precision_t* advantages;
     const precision_t* values;
     const precision_t* returns;
@@ -1347,11 +1341,7 @@ struct PPOKernelArgs {
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
-    const float* magnet_logp; // (N, T, A_total) magnet log-probs, NULL when off
-    const float* magnet_coef;
-    bool magnet_reverse;      // KL(policy || magnet) instead of KL(magnet || policy)
     int T_seq, A_total, N;
-    int pad;  // trailing zero-weight rows that only round the minibatch up to its fixed shape
     bool is_continuous;
 };
 
@@ -1359,13 +1349,9 @@ struct PPOBufs {
     Float grad_logits, grad_values, grad_logstd;
     Float ppo_partials;
     float* ent_coef;     // device scalar (graphs cannot bake host by-value)
-    Float magnet_logp;
-    float* magnet_coef;  // NULL when the magnet is off
-    bool magnet_reverse;
 };
 
-void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_total,
-        bool is_continuous, bool magnet) {
+void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_total, bool is_continuous) {
     long total = (long)N * T;
     int ppo_grid = ((int)total + PPO_THREADS - 1) / PPO_THREADS;
     bufs = (PPOBufs){
@@ -1374,8 +1360,6 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
         .grad_logstd = {.shape = {N, T, A_total}},
         .ppo_partials = {.shape = {ppo_grid * LOSS_N}},
         .ent_coef = NULL,
-        .magnet_logp = {.shape = {N, T, A_total}},
-        .magnet_coef = NULL,
     };
     alloc_register(alloc, &bufs.grad_logits);
     alloc_register(alloc, &bufs.grad_values);
@@ -1384,10 +1368,6 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
     }
     alloc_register(alloc, &bufs.ppo_partials);
     cudaMalloc((void**)&bufs.ent_coef, sizeof(float));
-    if (magnet) {
-        alloc_register(alloc, &bufs.magnet_logp);
-        cudaMalloc((void**)&bufs.magnet_coef, sizeof(float));
-    }
 }
 
 // Discrete only. mask is always present (env mask or synthetic all-ones).
@@ -1440,7 +1420,7 @@ __device__ __forceinline__ void ppo_continuous_head(
 __global__ void cache_imp_and_v(
         Prec dec_out,
         const float* __restrict__ actions,
-        const logprob_t* __restrict__ old_logprobs,
+        const precision_t* __restrict__ old_logprobs,
         const precision_t* __restrict__ action_mask,
         Prec logstd,
         const int* __restrict__ act_sizes,
@@ -1471,6 +1451,9 @@ __global__ void cache_imp_and_v(
             new_lp += lp;
         }
     } else {
+#ifdef PUFFER_NETHACK
+        int verb = (int)actions[idx * NUM_ATNS];
+#endif
         int logits_offset = 0;
         for (int h = 0; h < NUM_ATNS; ++h) {
             int A = act_sizes[h];
@@ -1481,12 +1464,27 @@ __global__ void cache_imp_and_v(
             for (int a = 0; a < A; ++a) {
                 logps[at_base + logits_offset + a] = cache[a] - lse;
             }
+#ifdef PUFFER_NETHACK
+            int used = nethack_head_used(verb, h);
+            if (used) {
+                int act = (int)actions[idx * NUM_ATNS + h];
+                if (h == 0) {
+                    float mix = 1.0f;
+                    new_lp += nethack_verb_train_logp(
+                        action_mask + at_base + logits_offset, A,
+                        cache[act] - lse, &mix);
+                } else {
+                    new_lp += cache[act] - lse;
+                }
+            }
+#else
             new_lp += cache[(int)actions[idx * NUM_ATNS + h]] - lse;
+#endif
             logits_offset += A;
         }
     }
     new_lp_out[idx] = new_lp;
-    imp_out[idx] = from_float(__expf(new_lp - logprob_to_float(old_logprobs[idx])));
+    imp_out[idx] = from_float(__expf(new_lp - to_float(old_logprobs[idx])));
 }
 
 Prec arch_forward_train(Arch* p, Weights& w,
@@ -1499,9 +1497,6 @@ Prec arch_forward_train(Arch* p, Weights& w,
         activations.encoder, *puf_squeeze(&x, 0), stream);
     h = p->network.forward_train(w.network, *puf_unsqueeze(&h, 0, B, TT),
         state, terminals, activations.network, agent_off, stream);
-    if (p->decoder.bind_observation) {
-        p->decoder.bind_observation(activations.decoder, x);
-    }
     Prec dec_out = p->decoder.forward(
         w.decoder, activations.decoder, *puf_squeeze(&h, 0), stream);
     Prec dec = *puf_unsqueeze(&dec_out, 0, B, TT);
@@ -1517,9 +1512,7 @@ __global__ void ppo_loss_compute(
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int tid = threadIdx.x;
     int total_elements = a.N * a.T_seq;
-    int real = (a.N - a.pad) * a.T_seq;
-    // Pad rows weigh 0, so every gradient and loss term below drops them.
-    float inv_NT = idx < real ? 1.0f / float(real) : 0.0f;
+    float inv_NT = 1.0f / float(total_elements);
 
     __shared__ float block_losses[LOSS_N][PPO_THREADS];
     for (int c = 0; c < LOSS_N; c++) {
@@ -1537,7 +1530,7 @@ __global__ void ppo_loss_compute(
         float val_pred = to_float(a.values_pred[logits_base]);
         float ent_coef = *a.ent_coef;
         float d_entropy_term = inv_NT * (-ent_coef);
-        float logratio = a.grad_values_pred[nt] - logprob_to_float(g.old_logprobs[nt]);
+        float logratio = a.grad_values_pred[nt] - to_float(g.old_logprobs[nt]);
         float ratio = __expf(logratio);
 
         // Value loss + gradient: 0.5 * max((v-r)^2, (v_clip-r)^2).
@@ -1562,8 +1555,6 @@ __global__ void ppo_loss_compute(
         }
         float d_new_logp = d_ratio * ratio;
         float total_entropy = 0.0f;
-        float magnet_coef = a.magnet_logp ? *a.magnet_coef : 0.0f;
-        float magnet_kl = 0.0f;
 
         if (a.is_continuous) {
             for (int h = 0; h < a.num_atns; ++h) {
@@ -1582,49 +1573,54 @@ __global__ void ppo_loss_compute(
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
             }
         } else {
+#ifdef PUFFER_NETHACK
+            int verb = (int)g.actions[nt * a.num_atns];
+            float verb_mix_scale = 1.0f;
+#endif
             int logits_offset = 0;
             for (int h = 0; h < a.num_atns; ++h) {
                 int A = a.act_sizes[h];
+#ifdef PUFFER_NETHACK
+                if (!nethack_head_used(verb, h)) {
+                    for (int j = 0; j < A; ++j) {
+                        a.grad_logits[at_base + logits_offset + j] = 0.0f;
+                    }
+                    logits_offset += A;
+                    continue;
+                }
+#endif
                 int act = (int)g.actions[nt * a.num_atns + h];
                 float ent = 0.0f;
-                float reverse_kl = 0.0f;
                 for (int j = 0; j < A; ++j) {
                     float logp = a.grad_logits[at_base + logits_offset + j];
                     ent -= __expf(logp) * logp;
-                    if (a.magnet_logp && a.magnet_reverse) {
-                        float lq = a.magnet_logp[at_base + logits_offset + j];
-                        reverse_kl += __expf(logp) * (logp - lq);
-                    }
                 }
                 total_entropy += ent;
-                magnet_kl += reverse_kl;
+#ifdef PUFFER_NETHACK
                 float d_logp = d_new_logp;
+                if (h == 0) {
+                    nethack_verb_train_logp(
+                        a.action_mask + at_base + logits_offset, A,
+                        a.grad_logits[at_base + act],
+                        &verb_mix_scale);
+                    d_logp *= verb_mix_scale;
+                }
+#else
+                float d_logp = d_new_logp;
+#endif
                 for (int j = 0; j < A; ++j) {
                     float logp = a.grad_logits[at_base + logits_offset + j];
                     float p = __expf(logp);
-                    float grad = ((j == act ? 1.0f : 0.0f) - p) * d_logp
+                    a.grad_logits[at_base + logits_offset + j] =
+                        ((j == act ? 1.0f : 0.0f) - p) * d_logp
                         + d_entropy_term * p * (-ent - logp);
-                    if (a.magnet_logp && a.magnet_reverse) {
-                        // KL(policy || magnet): d/dlogit_j = p_j (log p_j - log q_j - KL)
-                        float lq = a.magnet_logp[at_base + logits_offset + j];
-                        grad += magnet_coef * inv_NT * p * (logp - lq - reverse_kl);
-                    } else if (a.magnet_logp) {
-                        // KL(magnet || policy): d/dlogit_j = p_j - q_j
-                        float lq = a.magnet_logp[at_base + logits_offset + j];
-                        float q = __expf(lq);
-                        grad += magnet_coef * inv_NT * (p - q);
-                        if (q > 0.0f) {
-                            magnet_kl += q * (lq - logp);
-                        }
-                    }
-                    a.grad_logits[at_base + logits_offset + j] = grad;
                 }
                 logits_offset += A;
             }
         }
 
         float thread_loss = (pg_loss + a.vf_coef * v_loss
-            - ent_coef * total_entropy + magnet_coef * magnet_kl) * inv_NT;
+            - ent_coef * total_entropy) * inv_NT;
 
         block_losses[LOSS_PG][tid] = pg_loss * inv_NT;
         block_losses[LOSS_VF][tid] = v_loss * inv_NT;
@@ -1635,7 +1631,6 @@ __global__ void ppo_loss_compute(
         block_losses[LOSS_CLIPFRAC][tid] =
             (fabsf(ratio - 1.0f) > a.clip_coef ? 1.0f : 0.0f) * inv_NT;
         block_losses[LOSS_IMP][tid] = ratio * inv_NT;
-        block_losses[LOSS_MAGNET][tid] = magnet_kl * inv_NT;
     }
 
     block_reduce_sum(&block_losses[0][0], &ppo_partials[blockIdx.x * LOSS_N],
@@ -1664,7 +1659,7 @@ void ppo_loss_fwd_bwd(
         TrainGraph& graph,
         int* act_sizes, float* losses_acc,
         float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
-        PPOBufs& bufs, bool is_continuous, int pad,
+        PPOBufs& bufs, bool is_continuous,
         cudaStream_t stream) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
     int A_total = fused_cols - 1;  // last column is value
@@ -1693,10 +1688,7 @@ void ppo_loss_fwd_bwd(
         .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
-        .magnet_logp = bufs.magnet_coef ? bufs.magnet_logp.data : NULL,
-        .magnet_coef = bufs.magnet_coef,
-        .magnet_reverse = bufs.magnet_reverse,
-        .T_seq = T, .A_total = A_total, .N = N, .pad = pad,
+        .T_seq = T, .A_total = A_total, .N = N,
         .is_continuous = is_continuous,
     };
     ppo_loss_compute<<<ppo_grid, PPO_THREADS, 0, stream>>>(
