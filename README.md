@@ -4,7 +4,7 @@ Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-
 
 > [!NOTE]
 > **Built on [PufferLib](https://github.com/PufferAI/PufferLib) by Joseph Suarez and PufferAI.**  
-> `main` stays close to upstream PufferLib 5.0 with GPU RND (`train.rnd = 1`) and the three verified presets below. Older ablations (legacy Pathak ICM, FPG/backward-curriculum code, experimental CUDA sim, and test harnesses) are preserved on the [`ablations`](../../tree/ablations) branch.  
+> `main` stays close to upstream PufferLib 5.0 with RND (`train.rnd = 1`) and the three verified presets below. Older ablations (legacy Pathak ICM, FPG/backward-curriculum code, experimental CUDA sim, and test harnesses) are preserved on the [`ablations`](../../tree/ablations) branch.  
 > Hypers are no longer optimized.
 
 *(Dense implementation notes, tensor offsets, masked RAM bytes, and dev rules live in [`CLANKERS.md`](CLANKERS.md); config knobs live in [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md).)*
@@ -38,7 +38,7 @@ The policy reads a zero-leak structured view of the NES frame (`obs_strict = 1`,
 - **Active objects (shared MLP + DeepSet pool):** Up to `49` active slots (enemies, platforms, hammers, fireballs, power-ups; empty slots skipped) pass through a shared `95 → 32 → 32` MLP (`23` geometry/state floats + `72`-way one-hot type) and max/mean pool (`+ count/128`) into `65` features.
 - **Recurrent trunk & outputs:** The concatenated `161`-d vector projects to `256` into a 2-layer `MinGRU`, which tracks velocity and castle maze turns across `frame_skip = 4` steps before outputting `64` NES actions and extrinsic value $V_{\text{ext}}(s)$. Under `obs_strict = 1`, internal RAM timers and invisible blocks (such as the `4-2` vine block) are masked out (`0` QuickNES mismatches; exact offsets live in [`CLANKERS.md`](CLANKERS.md)).
 
-![Policy Encoder, MinGRU Trunk & Auxiliary GPU RND](docs/encoder_architecture.png)
+![Policy Encoder, MinGRU Trunk & Auxiliary RND](docs/encoder_architecture.png)
 
 ### 3. Why PufferLib First, Then Parallel Frontier Archives (3-Tier PLR)
 Most older SMB1 RL work ran small agent counts and overfit to `1-1` or a handful of stages. Because PufferLib gives fast iteration speed, huge agent counts, and built-in Protein sweeps, **plain on-policy PPO with zero archive already solved 25 of 32 levels at >=7/8** (`197 / 256` across all 32 levels, 0 mismatches), plateauing at `0/8` only on 7 hard stages (`1-3`, `4-4`, `5-3`, `7-4`, `8-1`, `8-3`, `8-4`).
@@ -60,6 +60,8 @@ Standard rollouts from `1-1` still waste millions of frames replaying early worl
 ### 4. Adaptive Cells vs Fixed Grid, `ad_stuck`, & Open Problems
 Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that parallel archive small: start with wide `256 px` cells and only subdivide where quadrant win rates statistically diverge ($|z| \ge 3.0$), up to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`).
 
+![Fixed 8x8 vs Fixed 32x32 vs Adaptive Quadtree on World 4-4](docs/fixed_vs_adaptive_cells.png)
+
 | Dynamic Adaptive Quadtree Cells (`1-1` & `4-4`, Real 3B Archive) | The `ad_stuck` Dilemma (`8-4`, Real 3B Archive) |
 |---|---|
 | ![Dynamic Adaptive Quadtree Cells on 1-1 and 4-4](docs/scene2_cells_t10.5.png) | ![The ad_stuck Dilemma on World 8-4](docs/scene2_cells_t23.0.png) |
@@ -80,13 +82,13 @@ Hyperparameters were swept for fixed `32 × 32 px` (`sq32`), not re-swept per gr
 - **Fluid RND / critic triggers instead of attempt timers:** Trigger splits when RND prediction variance, action disagreement, or quadrant critic spread (`pool_archive_split_rule = 1`) indicates distinct states inside a cell, rather than waiting out a fixed death count.
 - **Re-sweep adaptive vs fixed cleanly across Any% and Minus World** so each piece is compared on equal footing.
 
-### 5. Exploration Bursts, GPU RND & Glitches
+### 5. Exploration Bursts, RND & Glitches
 Warpless runs cleanly with exploration bonuses off (`train.rnd = 0`, `pool_explore = 0`). Any% (`4-2` hidden ceiling vine) and Minus World (`1-2` crouch-jump wall-clip) enable two Stage 1 exploration tools:
-- **GPU RND (`train.rnd = 1`):** [Random Network Distillation](https://arxiv.org/abs/1810.12894) (Burda et al., 2018) with a separate intrinsic value head (`src/rnd.cu`) rewards novel states during Stage 1.
+- **RND (`train.rnd = 1`):** [Random Network Distillation](https://arxiv.org/abs/1810.12894) (Burda et al., 2018) with a separate intrinsic value head (`src/rnd.cu`) rewards novel states during Stage 1.
 - **Go-Explore sticky bursts (`pool_explore = 1`):** [Go-Explore](https://arxiv.org/abs/2004.12919)-style macro-action bursts from frontier archive cells help reach hidden vines (`4-2`) and wall-clips (`1-2`).
 - **Glitch filter (`glitch_pay`):** Rewards Minus World entries from `1-2` while blocking normal exits so the policy cannot farm ordinary clears.
 
-![World 4-2 Exploration Breakthrough: RND vs Go-Explore Bursts](docs/chart_rnd_vs_burst.png)
+![How Go-Explore Sticky Bursts + RND Discover Hidden Routes (Real QuickNES Footage)](docs/rnd_burst_explainer.gif)
 
 *Caveat on the `4-2` ablation above: it tested `Pure Sparse` (`0/64`), `Burst Only` (`0/192`), and `Burst + RND` (`128/192`, `885K` warps), **not `RND Only` (`rnd = 1, burst = 0`)**. We know RND is required on top of bursts, not whether bursts are required on top of RND.*
 
@@ -189,7 +191,7 @@ python3 video/ghosts.py captures/1-1 ghosts_1-1.mp4     # requires numpy, Pillow
 |---|---|
 | [`ocean/mario_sim/`](ocean/mario_sim/) | 6502 static translator, environment, archive/PLR teacher, RND feature extraction, `sim2rom` evaluators |
 | [`ocean/retro/`](ocean/retro/) | QuickNES emulator core (LGPL-2.1) and NES validation helpers |
-| [`src/`](src/) | Upstream-aligned PufferLib 5.0 C/CUDA trainer (PPO, Protein sweeps, `src/rnd.cu` GPU RND) |
+| [`src/`](src/) | Upstream-aligned PufferLib 5.0 C/CUDA trainer (PPO, Protein sweeps, `src/rnd.cu` RND) |
 | [`config/`](config/) | Live [`mario_sim.ini`](config/mario_sim.ini), [`default.ini`](config/default.ini), and presets [`warpless_32.ini`](config/warpless_32.ini), [`any_percent.ini`](config/any_percent.ini), [`minus_world.ini`](config/minus_world.ini) |
 | [`CLANKERS.md`](CLANKERS.md) | Developer & coding-agent reference (encoder offsets, RAM masks, curriculum internals, verification checklist) |
 | [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md) | Guide to active knobs, category diffs, and GPU scaling |

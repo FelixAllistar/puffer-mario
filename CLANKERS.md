@@ -27,7 +27,7 @@ Implementation specifics, observation offsets, upstream PufferLib diff notes, an
 - `src/ini.h`: upstream + `--config FILE.ini` support (~24 lines).
 - `src/algo.cu`: upstream + optional `add_head_grad` parameter in `arch_backward` (~14 lines) for RND's intrinsic value head.
 - `src/pufferl.cu`: upstream + ~110 lines of minimal Mario hooks (`PUF_CONFIGURE`, `PUF_CPU_STEP_VALUES`, `PUF_CPU_POST_STEP`, `PUF_CHECKPOINT_HOOK`, `PUF_LOAD_HOOK`, `load_model_path` in `run_train`, `reward_clip`, and `src/rnd.cu`).
-- `src/rnd.cu`: standalone GPU RND (`train.rnd = 1`, `src/rnd.cu`, ~360 lines) with its own intrinsic value head; policy checkpoints (`.bin`) never store RND weights.
+- `src/rnd.cu`: standalone RND (`train.rnd = 1`, `src/rnd.cu`) with its own intrinsic value head; policy checkpoints (`.bin`) never store RND weights.
 - `src/ocean.cu`: includes `ocean/mario_sim/encoder.cu` and `ocean/mario_sim/rnd_features.cu`.
 
 ---

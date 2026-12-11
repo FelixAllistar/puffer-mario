@@ -78,7 +78,7 @@ All three verified presets live as standalone `.ini` files beside the default [`
 - `vec.total_agents`, `vec.num_threads`: Parallel CPU actors and OpenMP threads (`num_threads == OMP_NUM_THREADS`, multiple of `4`).
 - `policy.hidden_size`, `policy.num_layers`: `MinGRU` trunk width and depth (`256 × 2`).
 - `train.reward_clip`: Symmetric reward clamp before GAE (`0` disables clamping so speed bonuses and `glitch_pay` pass through uncapped).
-- `train.rnd` (`0` off, `1` on): GPU Random Network Distillation (`src/rnd.cu`) with a separate intrinsic value head (`rnd_scale`, `rnd_keep`, `rnd_gamma`, `rnd_normalize`, `rnd_episodic`).
+- `train.rnd` (`0` off, `1` on): Random Network Distillation (`src/rnd.cu`) with a separate intrinsic value head (`rnd_scale`, `rnd_keep`, `rnd_gamma`, `rnd_normalize`, `rnd_episodic`).
 
 ### Observation & Simulator (`[game]`)
 - `obs_strict` (`1`): Zero-leak real-NES view (hides RAM clocks/timers/collision bits and remaps visually identical hidden tiles). Keep `1` and pass `SIM2ROM_OBS_STRICT=1` to `sim2rom`.
