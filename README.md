@@ -8,7 +8,7 @@ Zero-demo RL for Super Mario Bros. (SMB1) across full 32-level Warpless, Any%, a
 > Hypers are no longer optimized.
 > Code has been partially de-slopped, but its best if you dont look at it <.<
 > still rewriting everything here
-> obligatory https://x.com/jsuarez/status/1943692998975402064
+> if youre new https://x.com/jsuarez/status/1943692998975402064
 
 *(Dense implementation notes, tensor offsets, masked RAM bytes, and dev rules live in [`CLANKERS.md`](CLANKERS.md); config knobs live in [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md).)*
 
