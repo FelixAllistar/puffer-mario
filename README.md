@@ -1,6 +1,6 @@
 # Puffer Mario
 
-Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-Game Minus World, verified frame-for-frame on QuickNES.
+Zero-demo RL for Super Mario Bros. (SMB1) across full 32-level Warpless, Any%, and New-Game Minus World, verified frame-for-frame on QuickNES.
 
 > [!NOTE]
 > **Built on [PufferLib](https://github.com/PufferAI/PufferLib) by Joseph Suarez and PufferAI.**  
