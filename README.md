@@ -6,6 +6,9 @@ Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-
 > **Built on [PufferLib](https://github.com/PufferAI/PufferLib) by Joseph Suarez and PufferAI.**  
 > `main` stays close to upstream PufferLib 5.0 with RND (`train.rnd = 1`) and the three verified presets below. Older ablations (legacy Pathak ICM, FPG/backward-curriculum code, experimental CUDA sim, and test harnesses) are preserved on the [`ablations`](../../tree/ablations) branch.  
 > Hypers are no longer optimized.
+> Code has been partially de-slopped, but its best if you dont look at it <.<
+> still rewriting everything here
+> obligatory https://x.com/jsuarez/status/1943692998975402064
 
 *(Dense implementation notes, tensor offsets, masked RAM bytes, and dev rules live in [`CLANKERS.md`](CLANKERS.md); config knobs live in [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md).)*
 
@@ -13,8 +16,7 @@ Zero-demo RL for Super Mario Bros. across full 32-level Warpless, Any%, and New-
 
 ## Verified Real-NES Benchmarks (`sim2rom` / QuickNES)
 
-Evaluated from New Game (`1-1`) inside an unmodified QuickNES 6502 emulator (`obs_strict = 1`, zero sim-to-NES mismatches).
-
+Full games, Real ROM
 | Category | Verified Result | Deathless | Fastest Clear | Mismatches | Config / Script |
 |---|---|---|---|---|---|
 | **32-Level Warpless** (`1-1` → `8-4`) | **118 / 128 (92.2%)** | 67 / 128 (52.3%) | **19m 54.7s** | 0 | [`warpless_32.ini`](config/warpless_32.ini) / [`warpless_32.sh`](recipes/warpless_32.sh) |
@@ -25,8 +27,8 @@ Evaluated from New Game (`1-1`) inside an unmodified QuickNES 6502 emulator (`ob
 
 ## How It Works
 
-### 1. Faithful-but-Slow 6502 Recompiler
-`setup.sh` statically translates `smb1.nes` and `smbdis.asm` into C++ (`ocean/mario_sim/`) so simulation physics and RAM quirks match QuickNES bit-for-bit. Most fast NES ports optimize away hardware edge cases, whereas this was built for glitch hunting against real 6502 behavior. That makes it slower than a hand-written C Mario port, and glitch hunting did not turn up unknown SMB1 glitches — if you want raw RL throughput rather than bit-exact NES glitches, you should probably swap in a lighter environment.
+### 1. Faithful-but-Slow Recompiler
+`setup.sh` statically translates `smb1.nes` and `smbdis.asm` into C++ (`ocean/mario_sim/`) so simulation physics and RAM quirks match QuickNES bit-for-bit. I thought this might lead to new glitches, or ... idk something? But millions of marios found nothin, so this was largely a waste and you may want to consider chopping it up more for better parallelization or use the FDS version? 
 
 ### 2. What the Agent Sees & Model Architecture
 The policy reads a zero-leak structured view of the NES frame (`obs_strict = 1`, `1,461` raw floats) through three small encoders merged into a 2-layer `256`-wide `MinGRU` ([Feng et al., 2024](https://arxiv.org/abs/2410.01201)):
@@ -41,11 +43,13 @@ The policy reads a zero-leak structured view of the NES frame (`obs_strict = 1`,
 ![Policy Encoder, MinGRU Trunk & Auxiliary RND](docs/encoder_architecture.png)
 
 ### 3. Why PufferLib First, Then Parallel Frontier Archives (3-Tier PLR)
-Most older SMB1 RL work ran small agent counts and overfit to `1-1` or a handful of stages. Because PufferLib gives fast iteration speed, huge agent counts, and built-in Protein sweeps, **plain on-policy PPO with zero archive already solved 25 of 32 levels at >=7/8** (`197 / 256` across all 32 levels, 0 mismatches), plateauing at `0/8` only on 7 hard stages (`1-3`, `4-4`, `5-3`, `7-4`, `8-1`, `8-3`, `8-4`).
+Most older SMB1 RL work ran small agent counts and overfit to `1-1` or a handful of stages. Because PufferLib gives fast iteration speed, allows for larger agent counts, and PROTEIN being so good at optimizing during sweeps, **plain on-policy PPO with zero archive already solved 25 of 32 levels at >=7/8** (`197 / 256` across all 32 levels, 0 mismatches), plateauing at `0/8` only on 7 hard stages (`1-3`, `4-4`, `5-3`, `7-4`, `8-1`, `8-3`, `8-4`).
 
 ![Plain PufferLib PPO Sweep Across All 32 Levels](docs/ppo_sweep_32_matrix.png)
 
-Standard rollouts from `1-1` still waste millions of frames replaying early worlds before ever reaching castle mazes or late jumps, while saving every frame dumps redundant states into memory. To close those last 7 stages — and train all 32 levels in parallel with a compact archive — resets run in three tiers (`pool_blocks = 4`):
+Since full games waste time and cause overfitting by reclearing early stages, the full game can be trained much faster in parallel, but then was very succecptible to finicky ratios. 
+
+After some fiddlin', I've found this 3-tier approach to atleast work. 
 
 1. **Pick a level:** Weight levels by their level-start failure rate (with a uniform floor so mastered levels stay fresh).
 2. **Level start vs saved states:** Split practice within a level between fresh starts and archived states using SFL learnability $p(1 - p)$ ([Rutherford et al., 2024](https://arxiv.org/abs/2408.15099)), shifting back toward full starts as a level becomes winnable.
@@ -58,7 +62,7 @@ Standard rollouts from `1-1` still waste millions of frames replaying early worl
 `reward_on_exit = 1` and `exit_reward` prevent wrong-pipe shortcuts and credit sub-area transitions across `1-2`, `2-2`, `4-2`, `7-2`, and `8-4`. All transition pairs and the `8-4` maze loop point are built into `mario_sim.h`, so no external `.fm2` movie file is needed.
 
 ### 4. Adaptive Cells vs Fixed Grid, `ad_stuck`, & Open Problems
-Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that parallel archive small: start with wide `256 px` cells and only subdivide where quadrant win rates statistically diverge ($|z| \ge 3.0$), up to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`).
+Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that parallel archive small and avoid having to manually finetune it per-env: start with widest, here `256 px`, cells and only subdivide where quadrant win rates statistically diverge ($|z| \ge 3.0$), up to `32 × 32 px` (`max_level = 3`) or `8 × 8 px` (`max_level = 5`).
 
 ![Fixed 8x8 vs Fixed 32x32 vs Adaptive Quadtree on World 4-4](docs/fixed_vs_adaptive_cells.png)
 
@@ -69,7 +73,7 @@ Adaptive quadtree cells (`pool_archive_adaptive = 1`) were built to keep that pa
 **What `ad_stuck` is — and why that stuck period hurts:**  
 Quadrant $z$-splitting breaks when a cell is stuck near 0% clear rate everywhere (an unsolved castle maze or wall-clip). Because all quadrants fail equally, $|z| \approx 0$ and the cell freezes at `256 px` forever. `ad_stuck` (`pool_archive_stuck_attempts`) tries to break the deadlock by forcing a split after $N$ failed attempts when a level still fails $>95\%$.
 
-The real catch is what happens **during that stuck waiting period**: while grinding out failed attempts before `ad_stuck` fires, the policy is not sampling or splitting fluidly and **overfits to weird, brittle behavior** inside an unsplit box. Setting $N$ too low (`ad_stuck = 60` on Warpless: `0%`, `8,483` cells) shatters `8-4` before the agent solves it; setting $N$ high (`200`) leaves a stuck window where bad habits lock in. Hardcoded attempt counters (`200` for Warpless, `150` for Any%, `60` for Minus World) are a band-aid — cell splitting needs to connect fluidly with the rest of the curriculum instead of relying on magic numbers.
+But now I'm back to a minor form of the original problem: **during that stuck waiting period**: while grinding out failed attempts before `ad_stuck` fires, the policy is not sampling or splitting fluidly and **overfits to weird, brittle behavior** inside an unsplit box. Setting $N$ too low (`ad_stuck = 60` on Warpless: `0%`, `8,483` cells) shatters `8-4` before the agent solves it; setting $N$ high (`200`) leaves a stuck window where bad habits lock in. Hardcoded attempt counters (`200` for Warpless, `150` for Any%, `60` for Minus World) are a band-aid — cell splitting needs to connect fluidly with the rest of the curriculum instead of relying on magic numbers.
 
 **Fixed vs adaptive results (and sweep caveat):**  
 Hyperparameters were swept for fixed `32 × 32 px` (`sq32`), not re-swept per grid variant, and because SMB1 is built on a uniform `16 px` tile grid, one fixed scale fits the whole game well:
@@ -94,6 +98,8 @@ Warpless runs cleanly with exploration bonuses off (`train.rnd = 0`, `pool_explo
 
 ### 6. Two-Stage Speedrun Polish
 Once Stage 1 learns full-route survival and glitch mechanics across all target levels, **Stage 2** turns off exploration bonuses (`train.rnd = 0`, `pool_explore = 0`), enables cross-level continuations (`pool_continue = 1`, `pool_continue_share = 0.75`) so the `MinGRU` sees seamless world transitions, and raises `time_bonus` to compress runs into speedruns.
+
+This could be eliminated with another sweep, better rewards, and an understanding of SMB1 speedruns but its a cheap way to avoid all of that for now.
 
 ---
 
