@@ -2,7 +2,7 @@
 #   make -f ocean/mario_sim/runtime.mk -j$(nproc) cpu bank-builder
 RUNTIME_DIR ?= build/mario_sim/runtime
 RUNTIME_SRC := ocean/mario_sim
-CPU_OPT ?= -O3
+CPU_OPT ?= -O3 -march=native
 INCLUDES := -I$(RUNTIME_DIR) -I$(RUNTIME_SRC)
 GENERATOR := $(RUNTIME_SRC)/generate_runtime.py $(RUNTIME_SRC)/generate_logic.py
 GEN_INPUTS := ocean/retro/roms/smb1_ntsc.nes build/mario_sim/reference/smbdis_complete.asm

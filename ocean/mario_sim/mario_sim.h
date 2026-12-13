@@ -90,6 +90,8 @@ struct Env {
     // game.backward: this episode starts from demonstration bw_demo at decision bw_start; bw_steps decisions so far,
     // bw_return their reward (for the early termination against the demonstration).
     int bw_on,bw_demo,bw_start,bw_steps;float bw_return;
+    // Per-env counters flushed in fpt_cpu_post_step to avoid per-step shared atomic cache-line bouncing.
+    uint32_t step_calls,obs_calls,obs_motion;
 };
 // Host side of the practice curriculum teacher. All EMA/decay/ranking runs here at a refresh; the
 // environment code only samples from `cdf` and adds to the integer counters.
@@ -1798,6 +1800,7 @@ void puf_init(Env* env,Dict* options) {
     env->is_practice=smb_practice_actor(env->rng%(unsigned)smb_actor_count,smb_actor_count,&fpt_host->game,&fpt_host->practice);
     env->episode.rng=smb_seed(fpt_host->task.seed,env->rng);env->state=new SmbLogic{};
     if(fpt_host->teacher.archive&&env->is_practice)env->archive_state=new SmbLogic{};
+    env->step_calls=0;env->obs_calls=0;env->obs_motion=0;
     fpt_cpu_envs.push_back(env);
 }
 void puf_reset(Env* env) {
@@ -1869,15 +1872,13 @@ void puf_reset(Env* env) {
         else env->loc_q=((x-env->loc_x0)*2>=env->loc_x1-env->loc_x0)|(((y-env->loc_y0)*2>=env->loc_y1-env->loc_y0)<<1);
     }
     if(env->agents[0].observations) {
-        env->observation_history.span=fpt_host->teacher.obs_velocity?fpt_host->game.frame_skip:0;
-        fpt_observe(env->state,fpt_host->bank->worlds.data()+(size_t)env->episode.world*SMB_PRG,
-            &env->observation_history,env->agents[0].observations);
-        {float* ob=env->agents[0].observations;auto& tt=fpt_host->teacher;
+        float* ob=env->agents[0].observations;auto& tt=fpt_host->teacher;
+        env->observation_history.span=tt.obs_velocity?fpt_host->game.frame_skip:0;
+        int known=fpt_observe_fast(env->state,fpt_host->bank->worlds.data()+(size_t)env->episode.world*SMB_PRG,
+            &env->observation_history,ob,tt.obs_strict);
         if(tt.obs_hide){ob[44]=0;ob[45]=0;}
-        if(tt.obs_strict)fpt_observe_strict(ob);
         if(tt.obs_more){const uint8_t* mm=env->state->ram;ob[34]=mm[0x750]*(1.0f/256);ob[35]=mm[0x6d6]*(1.0f/8);ob[44]=(mm[0x7f8]*100+mm[0x7f9]*10+mm[0x7fa])*(1.0f/400);ob[45]=mm[0x41c]*(1.0f/256);}
-        if(tt.obs_velocity){int known=0;for(int k=0;k<FPT_ENTITY_COUNT&&!known;k++)known=ob[FPT_ENTITY_OFFSET+k*FPT_ENTITY_FEATURES+FPT_E_MOTION_KNOWN]!=0;
-            __atomic_fetch_add(&tt.obs_calls,(uint64_t)1,__ATOMIC_RELAXED);if(known)__atomic_fetch_add(&tt.obs_motion,(uint64_t)1,__ATOMIC_RELAXED);}}
+        if(tt.obs_velocity){env->obs_calls++;if(known)env->obs_motion++;}
     }
 }
 // Pool scoring (CPU path): a block of TD errors adds its sum |GAE| (2^-20 units) and its length to the episode's
@@ -1962,7 +1963,7 @@ void puf_step(Env* env) {
             env->bw_on=0;
         }
     }
-    if(fpt_host->teacher.enabled)__atomic_fetch_add(&fpt_host->teacher.cpu_calls,1,__ATOMIC_RELAXED);
+    if(fpt_host->teacher.enabled)env->step_calls++;
     if(done&&env->game.stage>=32)__atomic_fetch_add(&fpt_host->teacher.glitch_events,(uint64_t)1,__ATOMIC_RELAXED);   // a wrong warp (logged only)
     if(done&&env->score_run) {   // score_patch.py: one more one-life outcome of this level from its start
         auto& tt=fpt_host->teacher;int st=env->practice.stage,won=env->episode.status==SMB_EPISODE_SUCCESS;
@@ -1974,14 +1975,12 @@ void puf_step(Env* env) {
     if(done&&fpt_host->teacher.pool_arrive>0&&fpt_host->teacher.archive&&env->is_practice&&env->episode.status==SMB_EPISODE_SUCCESS)fpt_archive_arrive(env,world);
     if(done){env->boundary_reached=1;puf_reset(env);}
     else {
-        env->observation_history.span=fpt_host->teacher.obs_velocity?fpt_host->game.frame_skip:0;
-        fpt_observe(env->state,world,&env->observation_history,env->agents[0].observations);
-        {float* ob=env->agents[0].observations;auto& tt=fpt_host->teacher;
+        float* ob=env->agents[0].observations;auto& tt=fpt_host->teacher;
+        env->observation_history.span=tt.obs_velocity?fpt_host->game.frame_skip:0;
+        int known=fpt_observe_fast(env->state,world,&env->observation_history,ob,tt.obs_strict);
         if(tt.obs_hide){ob[44]=0;ob[45]=0;}
-        if(tt.obs_strict)fpt_observe_strict(ob);
         if(tt.obs_more){const uint8_t* mm=env->state->ram;ob[34]=mm[0x750]*(1.0f/256);ob[35]=mm[0x6d6]*(1.0f/8);ob[44]=(mm[0x7f8]*100+mm[0x7f9]*10+mm[0x7fa])*(1.0f/400);ob[45]=mm[0x41c]*(1.0f/256);}
-        if(tt.obs_velocity){int known=0;for(int k=0;k<FPT_ENTITY_COUNT&&!known;k++)known=ob[FPT_ENTITY_OFFSET+k*FPT_ENTITY_FEATURES+FPT_E_MOTION_KNOWN]!=0;
-            __atomic_fetch_add(&tt.obs_calls,(uint64_t)1,__ATOMIC_RELAXED);if(known)__atomic_fetch_add(&tt.obs_motion,(uint64_t)1,__ATOMIC_RELAXED);}}
+        if(tt.obs_velocity){env->obs_calls++;if(known)env->obs_motion++;}
     }
     env->agents[0].rewards[0]=reward;env->agents[0].terminals[0]=(float)done;
 }
@@ -2269,9 +2268,13 @@ static void fpt_teacher_refresh_now() {
     std::lock_guard<std::mutex> guard(fpt_host->teacher.lock);fpt_teacher_cpu_refresh(fpt_host->teacher);
 }
 // Cadence: every practice_refresh_steps puf_step calls per CPU env, checked after each stepped buffer.
-static void fpt_cpu_post_step(Env*,int) {
+static void fpt_cpu_post_step(Env* envs,int count) {
     if(!fpt_host||!fpt_host->teacher.enabled)return;
     auto& t=fpt_host->teacher;uint64_t calls=__atomic_exchange_n(&t.cpu_calls,(uint64_t)0,__ATOMIC_RELAXED);
+    uint64_t oc=0,om=0;
+    for(int i=0;i<count;i++){calls+=envs[i].step_calls;envs[i].step_calls=0;oc+=envs[i].obs_calls;envs[i].obs_calls=0;om+=envs[i].obs_motion;envs[i].obs_motion=0;}
+    if(oc)__atomic_fetch_add(&t.obs_calls,oc,__ATOMIC_RELAXED);
+    if(om)__atomic_fetch_add(&t.obs_motion,om,__ATOMIC_RELAXED);
     std::lock_guard<std::mutex> guard(t.lock);t.agent_steps+=calls;t.since_refresh+=calls;
     if(t.since_refresh>=(uint64_t)t.refresh_steps*std::max<size_t>(1,fpt_cpu_envs.size())){t.since_refresh=0;fpt_teacher_cpu_refresh(t);}
 }

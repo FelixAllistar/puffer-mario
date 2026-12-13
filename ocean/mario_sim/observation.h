@@ -179,17 +179,128 @@ SMB_HD void fpt_observe_entity(const SmbLogic* s,const uint8_t* world,
     // attached hammers and emerging objects still supply geometry and state.
     o[FPT_E_COLLISION]=e.collision!=0;o[FPT_E_ACTIVE]=(float)e.active;
 }
+SMB_HD int fpt_tile_seen(int tile) {return tile==0x44||tile==0x5f||tile==0x60?0:tile==0x47?0x52:tile;}
+SMB_HD int fpt_observe_emit_entity(const SmbLogic* s,const uint8_t* world,
+        FptObservationHistory* history,int index,int px,int py,int frame,int span,float inv_span,
+        int strict,float* ent_base) {
+    FptEntity e=fpt_entity(s,world,index);FptEntityHistory* h=&history->entities[index];
+    if(!e.type){h->type=0;h->valid=0;return 0;}
+    if(h->type==e.type&&h->frame==frame-span) {
+        h->vx=e.x-h->x;h->vy=e.y-h->y;
+        h->valid=abs(h->vx)<=32*span&&abs(h->vy)<=32*span;
+    } else if(h->type!=e.type||h->frame!=frame)h->valid=0;
+    h->x=e.x;h->y=e.y;h->frame=frame;h->type=e.type;
+    float* o=ent_base+index*FPT_ENTITY_FEATURES;
+    o[FPT_E_TYPE]=(float)e.type;
+    o[FPT_E_DX]=(e.x-px)*(1.0f/256);
+    o[FPT_E_DY]=(e.y-py)*(1.0f/256);
+    o[FPT_E_WIDTH]=e.width*(1.0f/64);o[FPT_E_HEIGHT]=e.height*(1.0f/64);
+    o[FPT_E_VX]=h->valid?h->vx*(1.0f/8)*inv_span:0;o[FPT_E_VY]=h->valid?h->vy*(1.0f/8)*inv_span:0;
+    o[FPT_E_MOTION_KNOWN]=(float)h->valid;
+    for(int bit=0;bit<8;bit++)o[FPT_E_STATE_BITS+bit]=(e.state>>bit)&1;
+    o[FPT_E_DIRECTION]=(float)e.direction;
+    if(!strict) {
+        o[FPT_E_TIMER]=e.timer*(1.0f/256);o[FPT_E_INTERVAL]=e.interval*(1.0f/256);
+        o[FPT_E_COLLISION]=e.collision!=0;
+    }
+    o[FPT_E_PHASE_X]=e.phase_x;o[FPT_E_PHASE_Y]=e.phase_y;o[FPT_E_SPIN]=e.spin;
+    o[FPT_E_ACTIVE]=(float)e.active;
+    return h->valid;
+}
+SMB_HD int fpt_observe_fast(const SmbLogic* s,const uint8_t* world,FptObservationHistory* history,float* o,int strict) {
+    const uint8_t* m=s->ram;memset(o,0,FPT_PLAYER_FEATURES*sizeof(float));
+    int x=fpt_x(m,0),y=fpt_y(m,0),left=fpt_camera_left(m);
+    o[0]=fpt_signed(m[0x57])*(1.0f/64);
+    o[1]=(fpt_signed(m[0x9f])+m[0x433]*(1.0f/256))*(1.0f/8);
+    if(!strict){o[2]=m[0x400]*(1.0f/256);o[3]=m[0x416]*(1.0f/256);o[4]=m[0x705]*(1.0f/256);}
+    o[5]=(x&15)*(1.0f/16);o[6]=(y&15)*(1.0f/16);
+    o[7]=(x-left)*(1.0f/256);o[FPT_P_ANCHOR_Y]=y*(1.0f/256);
+    o[FPT_P_GRID_DX]=((left&~15)-x)*(1.0f/256);
+    o[10]=(m[0x754]?16:m[0x714]?24:32)*(1.0f/32);o[11]=1;
+    for(int j=0;j<4;j++)o[12+j]=m[0x1d]==j;
+    o[16]=m[0x33]==1;o[17]=m[0x33]==2;o[18]=m[0x45]==1;o[19]=m[0x45]==2;
+    for(int j=0;j<3;j++)o[20+j]=m[0x756]==j;
+    o[23]=m[0x714]!=0;o[24]=m[0x704]!=0;o[25]=m[0x716]!=0;o[26]=m[0xe]==8;
+    if(!strict) {
+        o[27]=m[0x783]*(1.0f/32);o[28]=m[0x782]*(1.0f/64);o[29]=m[0x785]*(1.0f/32);
+        o[30]=m[0x709]*(1.0f/256);o[31]=m[0x70a]*(1.0f/256);
+    }
+    o[32]=(m[0xd]&128)!=0;o[33]=(m[0xd]&64)!=0;
+    o[34]=(m[0xc]&1)!=0;o[35]=(m[0xc]&2)!=0;o[36]=(m[0xb]&8)!=0;o[37]=(m[0xb]&4)!=0;
+    if(!strict){o[38]=(m[0x490]&1)!=0;o[39]=(m[0x490]&2)!=0;}
+    o[40]=m[0x79e]*(1.0f/256);o[41]=m[0x79f]*(1.0f/256);
+    if(!strict) {
+        o[42]=(((int)m[0x707]-1)*256+m[0x708]-y)*(1.0f/256);o[43]=m[0x791]*(1.0f/64);
+        o[44]=(m[9]&1)!=0;o[45]=m[0x77f]*(1.0f/32);o[46]=m[0x723]!=0;
+    }
+    o[47]=(left+256-x)*(1.0f/256);
+    // Single-pass terrain write + flagpole scan (+ optional strict tile remapping).
+    int last=m[0x725]*16+m[0x726]-((m[0x71f]&3)==0),base_col=left>>4,left_aligned=left&~15;
+    float* terr=o+FPT_TERRAIN_OFFSET;
+    for(int col=0;col<FPT_GRID_W;col++) {
+        int abs_col=base_col+col;
+        if(abs_col*16>=left+256) {
+            for(int row=0;row<FPT_GRID_H;row++)terr[row*FPT_GRID_W+col]=-2.0f;
+        } else if(abs_col<last-31||abs_col>last) {
+            for(int row=0;row<FPT_GRID_H;row++)terr[row*FPT_GRID_W+col]=-1.0f;
+        } else {
+            const uint8_t* col_ptr=m+0x500+((abs_col&16)?0xd0:0)+(abs_col&15);
+            int shaft=left_aligned+col*16+6,shaft_ok=shaft>=left&&shaft<left+256;
+            float shaft_dx=(shaft-x)*(1.0f/256);
+            for(int row=0;row<FPT_GRID_H;row++) {
+                int tile=col_ptr[row*16];
+                if(shaft_ok&&(tile==0x24||tile==0x25)) {
+                    o[48]=1;o[49]=shaft_dx;o[50]=(32+row*16+16-y)*(1.0f/256);
+                }
+                terr[row*FPT_GRID_W+col]=(float)(strict?fpt_tile_seen(tile):tile);
+            }
+        }
+    }
+    if(o[48])for(int k=0;k<6;k++)if(m[0xf+k]&&m[0x16+k]==0x30)o[51]=(fpt_y(m,k+1)-y)*(1.0f/256);
+    o[FPT_P_SCROLL_FRACTION]=(left&15)*(1.0f/16);o[53]=m[0x70b]!=0;
+    o[54]=m[0x703]*(1.0f/64);o[55]=m[0x700]*(1.0f/64);
+    o[56]=(240-y-32)*(1.0f/256);
+    int control=m[0x499];if(control<12) {
+        const uint8_t* b=world+(0xe1fd-0x8000)+4*control;
+        for(int j=0;j<4;j++)o[57+j]=b[j]*(1.0f/32);
+    }
+    o[61]=m[0x74e]==0;o[62]=m[0x74e]==3;
+    if(!strict)o[63]=m[0x747]!=0;
+    float* ent_base=o+FPT_ENTITY_OFFSET;
+    memset(ent_base,0,FPT_ENTITY_COUNT*FPT_ENTITY_FEATURES*sizeof(float));
+    int frame=s->timing.video_frame,span=history->span>1?history->span:1;
+    float inv_span=1.0f/span;int any_motion=0;
+    for(int k=0;k<6;k++) {
+        int flag=m[0xf+k];
+        if(!flag) {
+            for(int seg=0;seg<6;seg++){FptEntityHistory* h=&history->entities[k*6+seg];h->type=0;h->valid=0;}
+            continue;
+        }
+        int id=m[0x16+k],is_fb=0;
+        if(flag&128) {
+            int parent=flag&127;
+            if(parent<6){int pid=m[0x16+parent];if(fpt_firebar(pid)&&pid>=0x1f)is_fb=1;}
+        } else if(fpt_firebar(id))is_fb=1;
+        if(is_fb) {
+            for(int seg=0;seg<6;seg++)
+                any_motion|=fpt_observe_emit_entity(s,world,history,k*6+seg,x,y,frame,span,inv_span,strict,ent_base);
+        } else {
+            any_motion|=fpt_observe_emit_entity(s,world,history,k*6,x,y,frame,span,inv_span,strict,ent_base);
+            for(int seg=1;seg<6;seg++){FptEntityHistory* h=&history->entities[k*6+seg];h->type=0;h->valid=0;}
+        }
+    }
+    for(int idx=FPT_ENTITY_MISC_OFFSET;idx<FPT_ENTITY_COUNT;idx++)
+        any_motion|=fpt_observe_emit_entity(s,world,history,idx,x,y,frame,span,inv_span,strict,ent_base);
+    return any_motion;
+}
 SMB_HD void fpt_observe(const SmbLogic* s,const uint8_t* world,FptObservationHistory* history,float* o) {
-    fpt_observe_player(s,world,o);
-    for(int cell=0;cell<FPT_GRID_CELLS;cell++)o[FPT_TERRAIN_OFFSET+cell]=(float)fpt_terrain_tile(s,cell);
-    for(int k=0;k<FPT_ENTITY_COUNT;k++)fpt_observe_entity(s,world,history,k,o+FPT_ENTITY_OFFSET+k*FPT_ENTITY_FEATURES);
+    fpt_observe_fast(s,world,history,o,0);
 }
 // game.obs_strict / SIM2ROM_OBS_STRICT (strict_patch.py, 12-05): only what the screen shows. Tiles drawn alike in the
 // game's metatile graphics table are shown alike: 0x44 (blank under a balance rope) and the hidden blocks 0x5f, 0x60 as
 // empty, the castle-wall brick 0x47 as the breakable brick 0x52. (0x23, 0x26, 0x67, 0x68 are drawn blank or alike too,
 // but a sprite is always drawn over them: bouncing block, vine, jumpspring.) Inputs read from bytes a player cannot
 // see are shown as 0.
-SMB_HD int fpt_tile_seen(int tile) {return tile==0x44||tile==0x5f||tile==0x60?0:tile==0x47?0x52:tile;}
 SMB_HD void fpt_observe_strict(float* o) {
     o[2]=o[3]=o[4]=0;o[27]=o[28]=o[29]=o[30]=o[31]=0;o[38]=o[39]=0;o[42]=o[43]=o[44]=o[45]=o[46]=0;o[63]=0;
     for(int cell=0;cell<FPT_GRID_CELLS;cell++)o[FPT_TERRAIN_OFFSET+cell]=(float)fpt_tile_seen((int)o[FPT_TERRAIN_OFFSET+cell]);

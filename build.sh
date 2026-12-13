@@ -47,7 +47,7 @@ done
 
 NVCC="$CUDA_HOME/bin/nvcc"
 command -v ccache >/dev/null && NVCC="ccache $NVCC"
-if [ "$DEBUG" = 1 ]; then NVCC_OPT=(-O0 -g); else NVCC_OPT=(-O2 --threads 0); fi
+if [ "$DEBUG" = 1 ]; then NVCC_OPT=(-O0 -g); else NVCC_OPT=(-O3 -Xcompiler=-march=native --threads 0); fi
 ARCH=${NVCC_ARCH:-native}
 
 OMP_LIB="-lomp5"
