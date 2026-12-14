@@ -1337,7 +1337,7 @@ struct PPOKernelArgs {
     const precision_t* logstd; // Continuous only
     const precision_t* values_pred;
     const int* act_sizes;
-    const precision_t* action_mask; // (N, T, A_total); always present
+    const precision_t* action_mask; // (N, T, A_total); optional
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
@@ -1370,16 +1370,18 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
     cudaMalloc((void**)&bufs.ent_coef, sizeof(float));
 }
 
-// Discrete only. mask is always present (env mask or synthetic all-ones).
+// Discrete only. All-legal environments omit the mask.
 __device__ __forceinline__ float load_logit_masked(
         const precision_t* __restrict__ logits, int logits_base,
         int logits_offset, int a,
         const precision_t* __restrict__ mask, int mask_base) {
     float l = to_float(logits[logits_base + logits_offset + a]);
+#ifndef PUF_ALL_ACTIONS_LEGAL
     float m = to_float(mask[mask_base + logits_offset + a]);
     if (m == 0.0f) {
         l = -1e4f;
     }
+#endif
     return l;
 }
 

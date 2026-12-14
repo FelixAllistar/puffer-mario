@@ -99,3 +99,87 @@ FPT_HD int fpt_encoder_weight_count(int hidden) {
 FPT_HD int fpt_policy_weight_count(int hidden,int layers) {
     return fpt_encoder_weight_count(hidden)+65*hidden+layers*3*hidden*hidden;
 }
+
+// Spatial MLP v1. All coordinates and categorical flags come from strict obs.
+enum {
+    FPT_S_GRID=64, FPT_S_PROFILE=FPT_S_GRID+2*FPT_GRID_CELLS,
+    FPT_S_FOOT=FPT_S_PROFILE+8*FPT_GRID_W, FPT_S_PATCH=FPT_S_FOOT+4,
+    FPT_S_ENTITIES=FPT_S_PATCH+25*6, FPT_S_K=12, FPT_S_FIELDS=19,
+    FPT_SPATIAL=FPT_S_ENTITIES+FPT_S_K*FPT_S_FIELDS
+};
+FPT_HD int fpt_spatial_weight_count(int hidden,int layers) {
+    return (FPT_SPATIAL+1+65+3*layers*hidden)*hidden;
+}
+// Bit 0 is contact, then brick/question, pipe, climb, coin, special/flag.
+// Preserve the two unknown states separately from visible air.
+FPT_HD int fpt_tile_bits(int tile) {
+    if(tile<0)return tile;
+    // Water/lava graphics are a potential hazard, never footing.
+    if(tile==0x86||tile==0x87)return 32;
+    int bits=0;
+    if(fpt_terrain_feature(tile,1,0,0,0,0))bits|=1;
+    if(fpt_terrain_feature(tile,3,0,0,0,0))bits|=2;
+    if(fpt_terrain_feature(tile,4,0,0,0,0))bits|=4;
+    if(fpt_terrain_feature(tile,5,0,0,0,0))bits|=8;
+    if(fpt_terrain_feature(tile,7,0,0,0,0))bits|=16;
+    if(fpt_terrain_feature(tile,6,0,0,0,0)||fpt_terrain_feature(tile,8,0,0,0,0))bits|=32;
+    return bits;
+}
+typedef struct {int surface,ceiling,flags,known;} FptColumn;
+FPT_HD FptColumn fpt_column(const int* grid,int col,int foot) {
+    FptColumn p={13,-1,0,1};
+    for(int y=0;y<13;y++){
+        int b=grid[y*17+col];
+        if(b<0){p.known=0;continue;}
+        p.flags|=b;
+        if(!(b&1))continue;
+        if(y<foot)p.ceiling=y;
+        else if(p.surface==13)p.surface=y;
+    }
+    return p;
+}
+FPT_HD float fpt_profile(FptColumn p,FptColumn prev,int foot,int j) {
+    if(!p.known)return j==2?-1:0;
+    switch(j){
+    case 0:return (p.surface-foot)/16.f;
+    case 1:return (foot-p.ceiling-1)/16.f;
+    case 2:return p.surface==13;
+    case 3:return prev.known&&prev.surface<13&&p.surface<13?(prev.surface-p.surface)/16.f:0;
+    case 4:return !!(p.flags&2);
+    case 5:return !!(p.flags&4);
+    case 6:return !!(p.flags&8);
+    default:return (p.flags>>4)*0.25f;
+    }
+}
+// Player origin is the top of the 16x32 sprite even when small. Grid starts at y=32.
+FPT_HD float fpt_patch(const int* grid,int x,int y,int cell,int ch) {
+    x+=cell%5-2;y+=cell/5-2;
+    int b=(unsigned)x<17&&(unsigned)y<13?grid[17*y+x]:-2;
+    return b<0?(ch==0?b:0):((b>>ch)&1);
+}
+FPT_HD int fpt_entity_class(int type) {
+    int id=type-1;
+    if(id>=0x24&&id<=0x2c)return 1; // platforms
+    if(id>=0x1b&&id<=0x22)return 2; // firebars
+    if(type>=FPT_ENTITY_MUSHROOM)return 3;
+    if(type==FPT_ENTITY_FIREBALL)return 4;
+    if(type==FPT_ENTITY_HAMMER)return 5;
+    if(type==FPT_ENTITY_BLOCK||id==0x2f)return 6;
+    return 0; // enemies and other actors
+}
+FPT_HD int fpt_entity_field(int j) {
+    switch(j) {
+    case 0:return FPT_E_DX;
+    case 1:return FPT_E_DY;
+    case 2:return FPT_E_VX;
+    case 3:return FPT_E_VY;
+    case 4:return FPT_E_WIDTH;
+    case 5:return FPT_E_HEIGHT;
+    case 6:return FPT_E_MOTION_KNOWN;
+    case 7:return FPT_E_ACTIVE;
+    case 8:return FPT_E_COLLISION;
+    case 9:return FPT_E_PHASE_X;
+    case 10:return FPT_E_PHASE_Y;
+    default:return FPT_E_SPIN;
+    }
+}

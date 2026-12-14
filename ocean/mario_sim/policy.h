@@ -3,6 +3,7 @@
 extern "C" {
 #endif
 void* fpt_policy_load(const char* path,int hidden,int layers);
+int fpt_policy_spatial(const void* policy);
 void fpt_policy_reset(void* policy);
 // Copy recurrent carry before an observation intervention; weights stay owned
 // by each policy. Returns zero if the policy shapes are incompatible.

@@ -14,15 +14,16 @@ static inline double smb_training_memory_mb(Ini* ini, int precision) {
     double m=puf_ini_get(ini,"train","minibatch_size");
     double h=puf_ini_get(ini,"policy","hidden_size");
     double l=puf_ini_get(ini,"policy","num_layers");
+    bool spatial=!strcmp(fpt_path(puf_ini_section(ini,"policy",0),"mario_encoder","cnn"),"spatial_mlp");
     double slots=1+(puf_ini_get(ini,"base","async")!=0);
     double updates=floor(puf_ini_get(ini,"train","replay_ratio")*a*t/m);
     double bytes=(slots+1)*a*t*(precision*(FPT_OBS+4)+8+64);
-    bytes+=precision*(a*(7117+h+(3*l+4)*h)
-        +m*(12979+h+(10*l+4)*h+2*65)
+    bytes+=precision*(a*((spatial?FPT_SPATIAL:7117)+h+(3*l+4)*h)
+        +m*((spatial?FPT_SPATIAL:12979)+h+(10*l+4)*h+2*65)
         +(slots+2)*a*l*h+(m/t)*(2*l+1)*h);
-    bytes+=4*(a*32+m*(32+49+210)); // pooling indices and reduction scratch
+    if(!spatial)bytes+=4*(a*32+m*(32+49+210)); // pooling indices and reduction scratch
     bytes+=a*(sizeof(Env)+sizeof(SmbLogic)+4*FPT_OBS+128);
-    bytes+=20*fpt_policy_weight_count((int)h,(int)l);
+    bytes+=20*(spatial?fpt_spatial_weight_count((int)h,(int)l):fpt_policy_weight_count((int)h,(int)l));
     // Graph nodes scale with unrolled recurrent training work, independently of
     // parameter count. Bound this separately so even small models cannot hang
     // for minutes constructing enormous graphs.

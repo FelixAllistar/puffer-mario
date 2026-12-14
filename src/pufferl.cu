@@ -376,11 +376,12 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
     bufs->action_mask  = {.shape = {T, B, mask_size}};
     Prec* prec_fields[] = {
         &bufs->observations, &bufs->values, &bufs->logprobs,
-        &bufs->rewards, &bufs->terminals, &bufs->action_mask,
+        &bufs->rewards, &bufs->terminals,
     };
     for (int i = 0; i < (int)(sizeof(prec_fields) / sizeof(prec_fields[0])); i++) {
         alloc_register(alloc, prec_fields[i]);
     }
+    if (mask_size) alloc_register(alloc, &bufs->action_mask);
     alloc_register(alloc, &bufs->actions);
 }
 
@@ -414,7 +415,7 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     view.logprobs     = puf_time_view(base->logprobs,     start_t, T);
     view.rewards      = puf_time_view(base->rewards,      start_t, T);
     view.terminals    = puf_time_view(base->terminals,    start_t, T);
-    view.action_mask  = puf_time_view(base->action_mask,  start_t, T);
+    if (base->action_mask.data) view.action_mask = puf_time_view(base->action_mask, start_t, T);
     return view;
 }
 
@@ -455,7 +456,7 @@ struct EnvBuf {
     Float actions;    // (total_agents, num_atns)
     Float rewards;    // (total_agents,)
     Float terminals;  // (total_agents,)
-    Byte action_mask; // (total_agents, mask_size); always allocated
+    Byte action_mask; // (total_agents, mask_size); optional
 };
 
 // Owned runnable policy instance. policies[0] is trainable; policies[i>0] are
@@ -609,7 +610,7 @@ __global__ void sample_logits(
         precision_t* logprobs,     // (B,)
         precision_t* value_out,    // (B,)
         curandStatePhilox4_32_10_t* rng_states,
-        precision_t* action_mask,  // (B, A_total); always allocated
+        precision_t* action_mask,  // (B, A_total); optional
         int mask_stride) {
     int B = dec_out.shape[0];
     int fused_cols = dec_out.shape[1];
@@ -675,6 +676,7 @@ __global__ void sample_logits(
                     break;
                 }
             }
+#ifndef PUF_ALL_ACTIONS_LEGAL
             // CDF fall-through (float rounding) lands on A - 1, which may be
             // masked; snap to the last legal action. A legitimate A - 1 pick
             // is always legal, so the snap is an exact no-op for it.
@@ -686,6 +688,7 @@ __global__ void sample_logits(
                     }
                 }
             }
+#endif
             // Float32 preserves large categorical IDs that BF16 cannot represent.
             int aidx = idx * num_atns + h;
             float action = (float)sampled;
@@ -827,14 +830,16 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         rew_dst.data, env->rewards.data + start,
         term_dst.data, env->terminals.data + start, block_size);
 
-    // Mask always allocated (env-written or synthetic all-ones). Continuous ignores it in sample.
+    // All-legal environments skip mask transport.
     int mask_size = rollouts.action_mask.shape[2];
     int mask_stride = mask_size;
-    Prec mask_slice = puf_slice(rollouts.action_mask, t, start, block_size);
-    cast<<<grid_size(block_size * mask_size), BLOCK_SIZE, 0, stream>>>(
-        mask_slice.data,
-        env->action_mask.data + (long)start * mask_size,
-        block_size * mask_size);
+    if (mask_size) {
+        Prec mask_slice = puf_slice(rollouts.action_mask, t, start, block_size);
+        cast<<<grid_size(block_size * mask_size), BLOCK_SIZE, 0, stream>>>(
+            mask_slice.data,
+            env->action_mask.data + (long)start * mask_size,
+            block_size * mask_size);
+    }
 
     // Per-policy forward: layout[b]..layout[b+1) within each buffer chunk.
     long act_cols = env->actions.shape[1];
@@ -856,7 +861,7 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         Float act_b = puf_slice(rollouts.actions,      t, sub, n);
         Prec lp_b   = puf_slice(rollouts.logprobs,     t, sub, n);
         Prec val_b  = puf_slice(rollouts.values,       t, sub, n);
-        Prec mask_b = puf_slice(rollouts.action_mask,  t, sub, n);
+        Prec mask_b = mask_size ? puf_slice(rollouts.action_mask, t, sub, n) : Prec{};
 
         // Per-policy state is compact (n agents); local index 0..n-1.
         int state_n = (int)st->shape[0] * n * (int)st->shape[2];
@@ -1032,7 +1037,6 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
     vec->size = num_envs;
 
     size_t obs_bytes = total_agents * OBS_SIZE * sizeof(obs_t);
-    size_t mask_bytes = total_agents * vec->mask_size * sizeof(unsigned char);
     cudaHostAlloc((void**)&vec->observations, obs_bytes, cudaHostAllocPortable);
     cudaHostAlloc((void**)&vec->actions, total_agents * NUM_ATNS * sizeof(float),
         cudaHostAllocPortable);
@@ -1046,8 +1050,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
     cudaHostAlloc((void**)&vec->step_values_raw, total_agents * sizeof(precision_t),
         cudaHostAllocPortable);
 #endif
-    cudaHostAlloc((void**)&vec->action_mask, mask_bytes, cudaHostAllocPortable);
-    memset(vec->action_mask, 1, mask_bytes);
+    if (vec->mask_size) {
+        size_t mask_bytes = total_agents * vec->mask_size * sizeof(unsigned char);
+        cudaHostAlloc((void**)&vec->action_mask, mask_bytes, cudaHostAllocPortable);
+        memset(vec->action_mask, 1, mask_bytes);
+    }
 
     float frozen_pct = dict_get(vk, "hist_policy_percent");
     for (int buf = 0; buf < num_buffers; buf++) {
@@ -1097,7 +1104,8 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
                 a->actions = vec->actions + (size_t)phys * NUM_ATNS;
                 a->rewards = vec->rewards + phys;
                 a->terminals = vec->terminals + phys;
-                a->action_mask = vec->action_mask + (size_t)phys * vec->mask_size;
+                a->action_mask = vec->mask_size
+                    ? vec->action_mask + (size_t)phys * vec->mask_size : nullptr;
             }
             eptr->tag = tag;
             eptr->boundary_reached = 0;
@@ -1110,7 +1118,6 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
 static void cpu_upload(PuffeRL* p, int start, int n, cudaStream_t stream) {
     VecEnv* v = p->vec;
     EnvBuf* e = &p->env;
-    long mask = v->mask_size;
     cudaMemcpyAsync(e->obs.data + (size_t)start * OBS_SIZE,
         v->observations + (size_t)start * OBS_SIZE,
         n * OBS_SIZE * sizeof(obs_t), cudaMemcpyHostToDevice, stream);
@@ -1118,9 +1125,12 @@ static void cpu_upload(PuffeRL* p, int start, int n, cudaStream_t stream) {
         n * sizeof(float), cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(e->terminals.data + start, v->terminals + start,
         n * sizeof(float), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(e->action_mask.data + (size_t)start * mask,
-        v->action_mask + (size_t)start * mask,
-        n * mask * sizeof(unsigned char), cudaMemcpyHostToDevice, stream);
+    if (v->mask_size) {
+        long mask = v->mask_size;
+        cudaMemcpyAsync(e->action_mask.data + (size_t)start * mask,
+            v->action_mask + (size_t)start * mask,
+            n * mask * sizeof(unsigned char), cudaMemcpyHostToDevice, stream);
+    }
 }
 
 // CPU worker handshake. Atomic on worker_state[]; calloc leaves BUF_STARTING.
@@ -1213,8 +1223,10 @@ static void* vec_thread_main(void* arg) {
             }
             PUF_CPU_STEP_VALUES(envs + env_start, env_count, vec->step_values, vec->rewards);
 #endif
+#ifndef PUF_STEP_WRITES_REWARD_TERMINAL
             memset(&vec->rewards[agent_start], 0, apb * sizeof(float));
             memset(&vec->terminals[agent_start], 0, apb * sizeof(float));
+#endif
             clock_gettime(CLOCK_MONOTONIC, &t0);
             #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
             for (int i = env_start; i < env_start + env_count; i++) {
@@ -1512,7 +1524,6 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     int B = src.observations.shape[1];
     int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
-    int mask_c = src.action_mask.shape[2];
     transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
         rollouts->observations.data, src.observations.data, T, B, obs_size);
     transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
@@ -1525,8 +1536,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         rollouts->terminals.data, src.terminals.data, T, B, 1);
     transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->values.data, src.values.data, T, B, 1);
-    transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
-        rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
+    if (src.action_mask.data) {
+        int mask_c = src.action_mask.shape[2];
+        transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
+            rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
+    }
 
     if (hypers->reward_clip > 0.0f) {
         clamp_precision_kernel<<<grid_size(
@@ -1567,7 +1581,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         graph.mb_terminals = slice_rows(rollouts->terminals, dest_off, Nmb);
         graph.mb_rewards = slice_rows(rollouts->rewards, dest_off, Nmb);
         graph.mb_values = slice_rows(rollouts->values, dest_off, Nmb);
-        graph.mb_action_mask = slice_rows(rollouts->action_mask, dest_off, Nmb);
+        graph.mb_action_mask = rollouts->action_mask.data
+            ? slice_rows(rollouts->action_mask, dest_off, Nmb) : Prec{};
         graph.mb_state = pufferl->train_state;
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
@@ -1804,8 +1819,12 @@ void puf_load_weights_into(Float dst, Prec params,
     assert(fp && "failed to open weights for reading");
     char* buf = (char*)malloc(nbytes);
     size_t nread = fread(buf, 1, nbytes, fp);
+    bool complete = (int64_t)nread == nbytes && fgetc(fp) == EOF && !ferror(fp);
     fclose(fp);
-    assert((int64_t)nread == nbytes && "failed to read weights");
+    if (!complete) {
+        free(buf);
+        throw std::runtime_error("checkpoint size mismatch: check policy.mario_encoder, hidden_size and num_layers");
+    }
     cudaMemcpy(dst.data, buf, nbytes, cudaMemcpyHostToDevice);
     free(buf);
     if (USE_BF16) {
@@ -1944,7 +1963,11 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     pufferl->is_continuous = is_continuous;
     vec->num_policies = num_policies;
     vec->policy_layout = (int*)calloc(1, (vec->num_policies + 1) * sizeof(int));
+#ifndef PUF_ALL_ACTIONS_LEGAL
     vec->mask_size = act_n;
+#else
+    vec->mask_size = 0;
+#endif
 
     // Device env IO (EnvBuf).
     pufferl->env = {
@@ -1952,20 +1975,22 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .actions =     {.shape = {total_agents, NUM_ATNS}},
         .rewards =     {.shape = {total_agents}},
         .terminals =   {.shape = {total_agents}},
-        .action_mask = {.shape = {total_agents, act_n}},
+        .action_mask = {.shape = {total_agents, vec->mask_size}},
     };
     EnvBuf* env = &pufferl->env;
-    size_t mask_bytes = total_agents * act_n * sizeof(unsigned char);
     cudaMalloc((void**)&env->obs.data, total_agents * OBS_SIZE * sizeof(obs_t));
     cudaMalloc((void**)&env->actions.data, total_agents * NUM_ATNS * sizeof(float));
     cudaMalloc((void**)&env->rewards.data, total_agents * sizeof(float));
     cudaMalloc((void**)&env->terminals.data, total_agents * sizeof(float));
-    cudaMalloc((void**)&env->action_mask.data, mask_bytes);
     cudaMemset(env->obs.data, 0, total_agents * OBS_SIZE * sizeof(obs_t));
     cudaMemset(env->actions.data, 0, total_agents * NUM_ATNS * sizeof(float));
     cudaMemset(env->rewards.data, 0, total_agents * sizeof(float));
     cudaMemset(env->terminals.data, 0, total_agents * sizeof(float));
-    cudaMemset(env->action_mask.data, 1, mask_bytes);
+    if (vec->mask_size) {
+        size_t mask_bytes = (size_t)total_agents * vec->mask_size;
+        cudaMalloc((void**)&env->action_mask.data, mask_bytes);
+        cudaMemset(env->action_mask.data, 1, mask_bytes);
+    }
 
     env_setup(pufferl, vec, &vec_kwargs, env_kwargs);
     pufferl->vec = vec;
@@ -2049,7 +2074,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     pufferl->async_num_slots = async_slots;
     int rollout_horizon = async_slots * horizon;
     register_rollout_buffers(&pufferl->rollouts,
-        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
+        acts, rollout_horizon, total_agents, input_size, num_action_heads, vec->mask_size);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
     if (!hypers.reset_every_horizon) {
         pufferl->rollouts.initial_states = {
@@ -2058,7 +2083,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts,
-        acts, total_agents, horizon, input_size, num_action_heads, act_n);
+        acts, total_agents, horizon, input_size, num_action_heads, vec->mask_size);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};

@@ -108,6 +108,8 @@ int main(int argc,char** argv) {
             :(int)puf_ini_get(&ini,reward_section,"max_frames");
         fpt_rom_require(horizon>0&&horizon<=1000000,"invalid episode limit");
         void* native_policy=fpt_policy_load(argv[1],hidden,layers);void* rom_policy=fpt_policy_load(argv[1],hidden,layers);
+        if(fpt_policy_spatial(native_policy)&&!obs_strict_eval)
+            throw std::runtime_error("spatial_mlp checkpoint requires SIM2ROM_OBS_STRICT=1");
         fpt_rom_require(native_policy&&rom_policy,"checkpoint is incompatible with semantic FPG observations and 64 actions; old RAM policies require the archived binary");
         std::unique_ptr<SmbBank> bank;
         if(!new_game){bank=std::make_unique<SmbBank>((root/"bank.bin").c_str());fpt_require_natural_bank(*bank);}

@@ -28,7 +28,8 @@ static void custom_rnd_features(float* x, const precision_t* obs, int n, cudaStr
 
 // Override encoder vtable when this env has a custom net.
 static void create_custom_encoder(Encoder* enc) {
-    create_fpt_encoder(enc);
+    if(fpt_spatial)create_spatial_encoder(enc);
+    else create_fpt_encoder(enc);
 }
 
 static void create_custom_decoder(Decoder* dec) {

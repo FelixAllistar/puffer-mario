@@ -1,12 +1,19 @@
 #!/bin/bash
-# Build the Mario trainer (OpenMP CPU simulator + CUDA PPO/RND trainer): ./build.sh [OUT=puffer] [--debug]
+# Build the Mario trainer (OpenMP CPU simulator + CUDA PPO/RND trainer): ./build.sh [OUT=puffer] [--debug] [--pgo-gen | --pgo-use | --test-spatial]
 # Needs ./setup.sh first (generates the recompiled game from your ROM).
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT=puffer
 DEBUG=0
+TARGET=cpu
+LOGIC=build/mario_sim/runtime/logic_cpu.a
+SOURCE=src/pufferl.cu
+MAIN=(-DPUFFERLIB_BUILD_MAIN)
 for arg in "$@"; do
     case $arg in
+        --pgo-gen) TARGET=pgo-gen ;;
+        --pgo-use) TARGET=pgo-use; LOGIC=build/mario_sim/runtime/pgo/use/logic_cpu.a ;;
+        --test-spatial) SOURCE=ocean/mario_sim/test_mario_spatial.cu; OUT=build/test_mario_spatial; MAIN=(build/mario_sim/fpg/policy.o) ;;
         --debug) DEBUG=1 ;;
         -*) echo "build.sh: unknown argument '$arg'" >&2; exit 1 ;;
         *) OUT=$arg ;;
@@ -20,7 +27,11 @@ if [ ! -d $RAYLIB ]; then
     curl -sL "https://github.com/raysan5/raylib/releases/download/5.5/$RAYLIB.tar.gz" | tar xz
 fi
 
-make -f ocean/mario_sim/runtime.mk -j"$(nproc)" cpu
+make -f ocean/mario_sim/runtime.mk -j"$(nproc)" "$TARGET"
+if [ "$TARGET" = pgo-gen ]; then exit 0; fi
+if [ "$SOURCE" != src/pufferl.cu ]; then
+    make -f ocean/mario_sim/fpg.mk build/mario_sim/fpg/policy.o
+fi
 ENV_HEADER=ocean/mario_sim/mario_sim.h
 
 CUDA_HOME=${CUDA_HOME:-${CUDA_PATH:-}}
@@ -61,11 +72,11 @@ $NVCC "${NVCC_OPT[@]}" -arch="$ARCH" -std=c++17 \
     -I. -Isrc -Iocean/mario_sim -I$RAYLIB/include \
     -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" $NCCL_IFLAG \
     -DENV_HEADER=\"$ENV_HEADER\" -DENV_NAME=mario_sim -DPUFFER_ENV_NAME=\"mario_sim\" \
-    -DPUFFERLIB_BUILD_MAIN -Xcompiler=-DPLATFORM_DESKTOP -Xcompiler=-fopenmp \
+    "${MAIN[@]}" -Xcompiler=-DPLATFORM_DESKTOP -Xcompiler=-fopenmp \
     -Xcompiler=-Wno-narrowing -Xcompiler=-Wno-unreachable-code \
     --diag-suppress=2361 --diag-suppress=111 --diag-suppress=128 \
-    src/pufferl.cu \
-    $RAYLIB/lib/libraylib.a build/mario_sim/runtime/logic_cpu.a \
+    "$SOURCE" \
+    $RAYLIB/lib/libraylib.a "$LOGIC" \
     -L"$CUDA_HOME/lib64" $NCCL_LFLAG -L"$CUDA_HOME/lib64/stubs" -lcuda \
     -lcudart -lnccl -lnvidia-ml -lcublas -lcusolver -lcurand \
     -lm -Xlinker=-lpthread $OMP_LIB -Xlinker=--allow-shlib-undefined -lGL \

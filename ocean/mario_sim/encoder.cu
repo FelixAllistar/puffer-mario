@@ -464,3 +464,119 @@ static void create_fpt_encoder(Encoder* e) {
         .reg_rollout=fpt_encoder_rollout,.create_weights=fpt_encoder_create,.in_dim=e->in_dim,
         .out_dim=e->out_dim,.activation_size=sizeof(FptEncoderActivations)};
 }
+
+// One block per observation. Rank active slots in parallel with a stable
+// slot-index tie break. No per-entity learned activations or global scratch.
+static_assert(FPT_SPATIAL==1024 && FPT_OBS==1461);
+__global__ void fpt_spatial_extract(precision_t* dst,const precision_t* src) {
+    __shared__ __align__(16) precision_t s_out[1024];
+    __shared__ int grid[FPT_GRID_CELLS],slots[FPT_S_K];
+    __shared__ FptColumn profiles[17];
+    __shared__ float dist[FPT_ENTITY_COUNT];
+    int t=threadIdx.x;
+    const precision_t* o=src+(long)blockIdx.x*FPT_OBS;
+    float fx=.5f-16*to_float(o[FPT_P_GRID_DX]),fy=16*to_float(o[FPT_P_ANCHOR_Y]);
+    int x=(int)floorf(fx),y=(int)floorf(fy);
+    if(t<64)s_out[t]=o[t];
+    if(t<4){
+        float f=t<2?fx-x:fy-y;
+        s_out[FPT_S_FOOT+t]=from_float(t&1?1-f:f);
+    }
+    if(t<FPT_GRID_CELLS){
+        int b=grid[t]=fpt_tile_bits((int)to_float(o[FPT_TERRAIN_OFFSET+t]));
+        s_out[FPT_S_GRID+2*t]=from_float(b<0?b:b&1);
+        s_out[FPT_S_GRID+2*t+1]=from_float(b<0?0:(b>>1)/32.f);
+    }
+    if(t<FPT_S_K)slots[t]=-1;
+    if(t<FPT_ENTITY_COUNT){
+        const precision_t* e=o+FPT_ENTITY_OFFSET+t*FPT_ENTITY_FEATURES;
+        float type=to_float(e[0]),dx=to_float(e[1]),dy=to_float(e[2]);
+        dist[t]=type>0&&type<FPT_ENTITY_TYPES&&to_float(e[FPT_E_ACTIVE])!=0?
+            dx*dx+dy*dy:INFINITY;
+    }
+    __syncthreads();
+    if(t<17)profiles[t]=fpt_column(grid,t,y);
+    if(t>=32&&t<32+FPT_ENTITY_COUNT){
+        int k=t-32;
+        float d=dist[k];
+        if(d<INFINITY){
+            int rank=0;
+            for(int i=0;i<FPT_ENTITY_COUNT;i++)rank+=dist[i]<d||(dist[i]==d&&i<k);
+            if(rank<FPT_S_K)slots[rank]=k;
+        }
+    }
+    if(t>=96&&t<246){
+        int i=t-96;
+        s_out[FPT_S_PATCH+i]=from_float(fpt_patch(grid,x,y,i/6,i%6));
+    }
+    __syncthreads();
+    if(t<136){
+        int c=t/8;
+        FptColumn prev=c?profiles[c-1]:FptColumn{};
+        s_out[FPT_S_PROFILE+t]=from_float(fpt_profile(profiles[c],prev,y,t%8));
+    }
+    if(t<FPT_S_K*FPT_S_FIELDS){
+        int k=slots[t/FPT_S_FIELDS],j=t%FPT_S_FIELDS;
+        float v=0;
+        if(k>=0){
+            const precision_t* e=o+FPT_ENTITY_OFFSET+k*FPT_ENTITY_FEATURES;
+            v=j<12?to_float(e[fpt_entity_field(j)]):j-12==fpt_entity_class((int)to_float(e[0]));
+        }
+        s_out[FPT_S_ENTITIES+t]=from_float(v);
+    }
+    __syncthreads();
+    if(t<sizeof(s_out)/sizeof(uint4))
+        reinterpret_cast<uint4*>(dst+(long)blockIdx.x*FPT_SPATIAL)[t]=reinterpret_cast<uint4*>(s_out)[t];
+}
+
+static Prec fpt_spatial_forward(void* w,void* acts,Prec input,cudaStream_t stream) {
+    auto* a=(FptEncoderActivations*)acts;
+    fpt_spatial_extract<<<input.shape[0],256,0,stream>>>(a->joined.data,input.data);
+    fpt_linear_forward((FptEncoderWeights*)w,0,a->joined,a->out,stream);
+    return a->out;
+}
+static void fpt_spatial_backward(void* w,void* acts,Prec grad,cudaStream_t stream) {
+    auto* a=(FptEncoderActivations*)acts;
+    int n=numel(grad.shape);
+    fpt_relu_grad<<<grid_size(n),BLOCK_SIZE,0,stream>>>(grad.data,a->out.data,n);
+    fpt_linear_backward((FptEncoderWeights*)w,a,0,a->joined,grad,nullptr,stream);
+}
+static void* fpt_spatial_create(void* self) {
+    auto* e=(Encoder*)self;
+    if(e->in_dim!=FPT_OBS||e->out_dim<32||e->out_dim%32)
+        throw std::runtime_error("spatial_mlp requires 1461 inputs and hidden_size divisible by 32");
+    auto* ew=(FptEncoderWeights*)calloc(1,sizeof(FptEncoderWeights));
+    ew->hidden=e->out_dim;
+    ew->w[0]={.shape={ew->hidden,FPT_SPATIAL}};
+    ew->b[0]={.shape={ew->hidden}};
+    return ew;
+}
+static void fpt_spatial_init(void* w,ulong* seed,cudaStream_t stream) {
+    auto* ew=(FptEncoderWeights*)w;
+    puf_kaiming_init(&ew->w[0],sqrtf(2.f),(*seed)++,stream);
+    cudaMemsetAsync(ew->b[0].data,0,ew->hidden*sizeof(precision_t),stream);
+}
+static void fpt_spatial_params(void* w,Allocator* alloc) {
+    auto* ew=(FptEncoderWeights*)w;
+    alloc_register(alloc,&ew->w[0]);alloc_register(alloc,&ew->b[0]);
+}
+static void fpt_spatial_rollout(void* w,void* acts,Allocator* alloc,int B) {
+    auto* a=(FptEncoderActivations*)acts;
+    *a={};
+    a->joined={.shape={B,FPT_SPATIAL}};
+    a->out={.shape={B,((FptEncoderWeights*)w)->hidden}};
+    alloc_register(alloc,&a->joined);alloc_register(alloc,&a->out);
+}
+static void fpt_spatial_train(void* w,void* acts,Allocator* alloc,Allocator* grads,int B) {
+    fpt_spatial_rollout(w,acts,alloc,B);
+    auto* a=(FptEncoderActivations*)acts;
+    auto* ew=(FptEncoderWeights*)w;
+    a->dw[0]=ew->w[0];a->db[0]=ew->b[0];
+    alloc_register(grads,&a->dw[0]);alloc_register(grads,&a->db[0]);
+}
+static void create_spatial_encoder(Encoder* e) {
+    *e=Encoder{.forward=fpt_spatial_forward,.backward=fpt_spatial_backward,
+        .init_weights=fpt_spatial_init,.reg_params=fpt_spatial_params,.reg_train=fpt_spatial_train,
+        .reg_rollout=fpt_spatial_rollout,.create_weights=fpt_spatial_create,.in_dim=e->in_dim,
+        .out_dim=e->out_dim,.activation_size=sizeof(FptEncoderActivations)};
+}

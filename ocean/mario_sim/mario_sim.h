@@ -22,6 +22,8 @@ typedef float obs_t;
 #define OBS_SIZE FPT_OBS
 #define NUM_ATNS 1
 #define ACT_SIZES {64}
+#define PUF_ALL_ACTIONS_LEGAL
+#define PUF_STEP_WRITES_REWARD_TERMINAL
 struct Log {
     float perf,score,episode_return,episode_length,n;
     float successes,deaths,timeouts,normal_flags,generated,world_variant;
@@ -293,7 +295,7 @@ struct FpgTimeHost {
 };
 static std::unique_ptr<FpgTimeHost> fpt_host;
 static int fpt_references;
-static bool fpt_evaluating;
+static bool fpt_evaluating, fpt_spatial;
 static int fpt_eval_level=-1;
 static uint64_t fpt_eval_bank_hash;
 static Dict smb_fpg_options={},smb_game_options={};
@@ -331,6 +333,9 @@ static const char* fpt_path(Dict* d,const char* key,const char* fallback) {
 }
 static void fpt_configure(Ini* ini,const char* mode,const char* checkpoint) {
     fpt_evaluating=!strcmp(mode,"eval");fpt_eval_level=-1;fpt_eval_bank_hash=0;
+    const char* encoder=fpt_path(puf_ini_section(ini,"policy",0),"mario_encoder","cnn");
+    fpt_spatial=!strcmp(encoder,"spatial_mlp");
+    if(!fpt_spatial&&strcmp(encoder,"cnn"))throw std::runtime_error("policy.mario_encoder must be cnn or spatial_mlp");
     Dict* env_options=puf_ini_section(ini,"env",0);
     const char* kind=fpt_path(env_options,"mode","game");
     if(strcmp(kind,"game")&&strcmp(kind,"fpg")&&strcmp(kind,"mixed"))throw std::runtime_error("env.mode must be game, fpg or mixed");
@@ -1002,6 +1007,14 @@ static void fpt_setup(Dict* options) {
         fpt_host->module=fpt_path(options,"engine_module","build/mario_sim/runtime/cuda_replay.cubin");
     }
     auto& h=*fpt_host;h.game.fpg_fraction=smb_fpg_fraction;
+    // Evaluation disables the archive (and hence its observation options).
+    if(fpt_spatial){
+        if(!fpt_integer(&smb_game_options,"obs_strict",0,0,1)||fpt_integer(&smb_game_options,"obs_more",0,0,1))
+            throw std::runtime_error("spatial_mlp requires game.obs_strict = 1 and obs_more = 0");
+        h.teacher.obs_strict=1;
+        h.teacher.obs_velocity=fpt_integer(&smb_game_options,"obs_velocity",0,0,1);
+        h.teacher.obs_hide=fpt_integer(&smb_game_options,"obs_hide",0,0,1);
+    }
     h.game.frame_skip=fpt_integer(&smb_game_options,"frame_skip",1,1,8);
     // Pool mode (training only): every actor is a practice actor and every start is in the teacher's pool.
     h.teacher.pool=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool",0,0,1);
@@ -1013,7 +1026,7 @@ static void fpt_setup(Dict* options) {
     // Pool archive (training only): start states from the policy's own play instead of the practice bank's.
     h.teacher.archive=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive",0,0,1);
     if(h.teacher.archive&&!h.teacher.pool)throw std::runtime_error("game.pool_archive = 1 needs game.pool = 1");
-    if(!h.teacher.archive&&!fpt_evaluating&&fpt_integer(&smb_game_options,"obs_strict",0,0,1))throw std::runtime_error("game.obs_strict = 1 is read with the archive settings and needs game.pool_archive = 1");
+    if(!fpt_spatial&&!h.teacher.archive&&!fpt_evaluating&&fpt_integer(&smb_game_options,"obs_strict",0,0,1))throw std::runtime_error("game.obs_strict = 1 is read with the archive settings and needs game.pool_archive = 1");
     h.teacher.archive_adaptive=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive_adaptive",0,0,1);
     if(h.teacher.archive_adaptive&&!h.teacher.archive)throw std::runtime_error("game.pool_archive_adaptive = 1 needs game.pool_archive = 1");
     h.teacher.archive_split_rule=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive_split_rule",0,0,1);
@@ -1945,9 +1958,10 @@ void puf_step(Env* env) {
     if(!(raw>=0&&raw<64)||raw!=(float)action)throw std::runtime_error("invalid FPG timing action");
     auto* world=fpt_host->bank->worlds.data()+(size_t)env->episode.world*SMB_PRG;
     // game.frame_skip: the action is held for up to frame_skip frames (fewer when the episode ends); rewards add up.
+    const auto buttons=smb_action_buttons(action);
     float reward=0;int done=0;
     for(int k=0;k<fpt_host->game.frame_skip&&!done;k++) {
-        if(smb_native_frame(env->state,world,smb_action_buttons(action)))throw std::runtime_error("FPG timing simulation fault");
+        if(smb_native_frame(env->state,world,buttons))throw std::runtime_error("FPG timing simulation fault");
         float r=smb_after_frame(env,env->state,&fpt_host->task,&fpt_host->time,&fpt_host->curriculum,fpt_host->table.data(),&fpt_host->game,&fpt_host->practice,&fpt_host->teacher.device);
         reward=k?reward+r:r;done=env->episode.status!=SMB_EPISODE_ACTIVE;
     }
