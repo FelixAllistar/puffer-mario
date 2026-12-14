@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build the Mario trainer (OpenMP CPU simulator + CUDA PPO/RND trainer): ./build.sh [OUT=puffer] [--debug] [--pgo-gen | --pgo-use | --test-spatial]
+# Build the Mario trainer (OpenMP CPU simulator + CUDA PPO/RND trainer).
+# ./build.sh [OUT=puffer] [--debug] [--pgo-gen | --pgo-use | --test-spatial | --test-rnd]
 # Needs ./setup.sh first (generates the recompiled game from your ROM).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,6 +14,11 @@ for arg in "$@"; do
     case $arg in
         --pgo-gen) TARGET=pgo-gen ;;
         --pgo-use) TARGET=pgo-use; LOGIC=build/mario_sim/runtime/pgo/use/logic_cpu.a ;;
+        --test-rnd)
+            SOURCE=ocean/mario_sim/test_rnd_parity.cu
+            OUT=build/test_rnd_parity
+            MAIN=()
+            ;;
         --test-spatial) SOURCE=ocean/mario_sim/test_mario_spatial.cu; OUT=build/test_mario_spatial; MAIN=(build/mario_sim/fpg/policy.o) ;;
         --debug) DEBUG=1 ;;
         -*) echo "build.sh: unknown argument '$arg'" >&2; exit 1 ;;
@@ -29,7 +35,7 @@ fi
 
 make -f ocean/mario_sim/runtime.mk -j"$(nproc)" "$TARGET"
 if [ "$TARGET" = pgo-gen ]; then exit 0; fi
-if [ "$SOURCE" != src/pufferl.cu ]; then
+if [ "$SOURCE" = ocean/mario_sim/test_mario_spatial.cu ]; then
     make -f ocean/mario_sim/fpg.mk build/mario_sim/fpg/policy.o
 fi
 ENV_HEADER=ocean/mario_sim/mario_sim.h

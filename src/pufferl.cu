@@ -1513,8 +1513,8 @@ __global__ void puf_stamp(unsigned long long* dst) {
 
 #include "rnd.cu"
 
-static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
-        cudaStream_t stream) {
+static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
+    cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
     RolloutBuf* rollouts = &pufferl->train_rollouts;
     unsigned long long* st = pufferl->profile.stamps + slot * NUM_TE;
@@ -1549,7 +1549,7 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             numel(rollouts->rewards.shape));
     }
     if (pufferl->rnd) {
-        rnd_train_epoch(pufferl->rnd, rollouts, B, slot, stream);
+        rnd_train_epoch(pufferl->rnd, rollouts, B, stream);
     }
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
@@ -1562,7 +1562,16 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             cudaMemcpyDeviceToDevice, stream);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
+}
 
+static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
+    cudaStream_t stream) {
+    Hypers* hypers = &pufferl->hypers;
+    RolloutBuf* rollouts = &pufferl->train_rollouts;
+    unsigned long long* st = pufferl->profile.stamps + slot * NUM_TE;
+    if (!pufferl->rnd) {
+        prepare_epoch(pufferl, src, slot, stream);
+    }
     int batch_size = hypers->total_agents * hypers->horizon;
     int mb_segs = hypers->minibatch_size / hypers->horizon;
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
@@ -1625,15 +1634,22 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             pufferl->rnd ? pufferl->rnd->v_g : NULL,
             pufferl->rnd ? pufferl->rnd->vh_params : NULL);
 
+        Rnd* rnd = pufferl->rnd;
         if (pufferl->nccl_comm != NULL && hypers->world_size > 1) {
             ncclAllReduce(pufferl->grad.data, pufferl->grad.data,
                 numel(pufferl->grad.shape), NCCL_PRECISION, ncclAvg,
                 pufferl->nccl_comm, stream);
+            if (rnd) {
+                ncclResult_t result = ncclAllReduce(rnd->vh_grads, rnd->vh_grads,
+                    rnd->trunk + 1, ncclFloat, ncclAvg, pufferl->nccl_comm, stream);
+                assert(result == ncclSuccess);
+            }
         }
         muon_step(&pufferl->muon, primary->master_weights,
             pufferl->grad, hypers->max_grad_norm, stream);
-        if (pufferl->rnd) {
-            rnd_value_step(pufferl->rnd, stream);
+        if (rnd) {
+            rnd_update(rnd, rnd->vh_step, rnd->vh_params, rnd->vh_grads,
+                rnd->vh_m, rnd->vh_v, rnd->trunk + 1, NULL, stream);
         }
         if (USE_BF16) {
             int n = numel(primary->param.shape);
@@ -1682,6 +1698,10 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
     bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
     profile_begin("train_forward_backward", hypers->profile);
+    // Dynamic RND launches precede capture and every replay on this stream.
+    if (pufferl->rnd) {
+        prepare_epoch(pufferl, src, slot, train_stream);
+    }
     if (first) {
         double t_cap = wall_clock();
         assert(cudaStreamBeginCapture(
@@ -1924,11 +1944,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         printf("Rank %d/%d: NCCL initialized\n", hypers.rank, hypers.world_size);
     }
 
-    pufferl->seed = (ulong)hypers.seed + hypers.rank;
-
     // GPU tensors allocated into pufferl->env; vec aliases them.
     int total_agents = dict_get(&vec_kwargs, "total_agents");
     int num_buffers = dict_get(&vec_kwargs, "num_buffers");
+    pufferl->seed = (ulong)hypers.seed + (ulong)hypers.rank * num_buffers;
     VecEnv* vec = (VecEnv*)calloc(1, sizeof(VecEnv));
     vec->total_agents = total_agents;
     vec->buffers = num_buffers;
@@ -2155,12 +2174,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMemcpy(pufferl->muon.lr, &hypers.lr, sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(pufferl->muon.mb.data, 0, numel(pufferl->muon.mb.shape) * sizeof(float));
     if (hypers.rnd) {
-        if (hypers.world_size > 1) {
-            fprintf(stderr, "train.rnd: one GPU only\n");
-            exit(1);
-        }
-        pufferl->rnd = rnd_create(&pufferl->hypers, input_size, (unsigned)hypers.seed * 7919u,
-            (long)minibatch_segments * horizon, total_agents, hypers.hidden_size);
+        pufferl->rnd = rnd_create(&pufferl->hypers, input_size,
+            (unsigned)hypers.seed * 7919u, (long)minibatch_segments * horizon,
+            total_agents, hypers.hidden_size, pufferl->nccl_comm, pufferl->train_stream);
     }
 
 #ifdef PUFFER_NETHACK

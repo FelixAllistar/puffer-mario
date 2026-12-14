@@ -21,9 +21,16 @@ void puf_normal_init(Prec* dst, float std, ulong seed, cudaStream_t stream) {
 #include "../ocean/mario_sim/rnd_features.cu"
 
 // train.rnd input features for this env (src/rnd.cu).
-static int custom_rnd_input_size(int obs_size) { return fpt_rnd_input_size(obs_size); }
-static void custom_rnd_features(float* x, const precision_t* obs, int n, cudaStream_t stream) {
-    fpt_rnd_features(x, obs, n, stream);
+static int custom_rnd_input_size(int obs_size) {
+    assert(obs_size == FPT_OBS && "train.rnd: unexpected observation size");
+    return FPT_RND_INPUTS;
+}
+
+static void custom_rnd_features(float* x, const precision_t* obs, int n,
+    const int* indices, const float* mean, const float* inv, cudaStream_t stream) {
+    long total = (long)n * FPT_RND_INPUTS;
+    fpt_rnd_features_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        x, obs, indices, mean, inv, total);
 }
 
 // Override encoder vtable when this env has a custom net.
