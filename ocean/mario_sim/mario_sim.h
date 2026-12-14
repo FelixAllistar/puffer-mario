@@ -82,6 +82,7 @@ struct Env {
     // dying or a timeout first is a loss; a level clear first is a win.
     int loc_on,loc_x0,loc_x1,loc_y0,loc_y1,loc_q;uint32_t loc_area;   // loc_q: the start's quadrant of the box
     int arrive_start;   // game.pool_arrive: this level-start run loads a stored arrival state, not the fresh root
+    int arrive_stage;   // last stage whose arrival was already recorded in this continuing/normal episode
     int gen_half;       // game.pool_generate_halfway: this run began from a generated halfway restart (practice only, no statistics)
     int score_run;      // score_patch.py: a level-start run as small Mario without the burst; its outcome counts in the sweep's score
     int pool_cont;   // this practice episode plays on past a clear (drawn at its start from pool_continue_share)
@@ -212,7 +213,7 @@ struct SmbTeacherHost {
     int obs_hide=0,obs_velocity=0,obs_strict=0;uint64_t obs_calls=0,obs_motion=0;
     // Second version: each stage's 8 latest arrival states, drawn as that stage's level start (the fresh start and
     // each stored arrival equally likely). arrival_starts = practice runs that began from one.
-#define SMB_ARRIVE_RING 8
+#define SMB_ARRIVE_RING 64
     std::vector<SmbLogic> arrivals;uint32_t arrival_filled[32]={},arrival_next[32]={};uint64_t arrival_starts=0;
     // pool_generate (2026-12-01, 0 = off): level starts made by the game's own code (gen_patch.py). Every
     // level-start draw takes a generated state; with this probability it makes a new one first. gen_roots = the
@@ -909,7 +910,7 @@ template<class World> static int fpt_generate_start(SmbLogic* s,const SmbLogic* 
 // bank start back byte for byte. The trainer does not start without all 32.
 static void fpt_generate_setup(FpgTimeHost& h) {
     auto& t=h.teacher;
-    if(!t.pool||!t.archive||t.pool_continue||t.pool_arrive>0)throw std::runtime_error("game.pool_generate needs game.pool = 1, game.pool_archive = 1, game.pool_continue = 0 and game.pool_arrive = 0");
+    if(!t.pool||!t.archive)throw std::runtime_error("game.pool_generate needs game.pool = 1 and game.pool_archive = 1");
     if(t.pool_generate_forms>0)fprintf(stderr,"[mario_sim/pool] pool_generate_forms = %g: that share of the generated level starts has a big or a fire Mario (half each), set after the lose-a-life routine's frame so that the game's own load builds him\n",t.pool_generate_forms);
     const uint8_t* world=h.bank->worlds.data();
     t.gen_roots.resize(32);t.generated.resize((size_t)32*SMB_GEN_RING);
@@ -1044,7 +1045,7 @@ static void fpt_setup(Dict* options) {
     }}
     if(h.pool_explore&&!(h.teacher.pool&&h.teacher.archive&&h.pool_jitter>0))throw std::runtime_error("game.pool_explore = 1 needs game.pool = 1, game.pool_archive = 1 and game.pool_jitter > 0");
     if(h.pool_explore==2&&!h.teacher.archive_adaptive)throw std::runtime_error("game.pool_explore = 2 needs game.pool_archive_adaptive = 1");
-    if(h.teacher.pool_arrive>0&&(!h.teacher.pool||h.teacher.pool_continue))throw std::runtime_error("game.pool_arrive needs game.pool = 1 and game.pool_continue = 0");
+    if(h.teacher.pool_arrive>0&&!h.teacher.pool)throw std::runtime_error("game.pool_arrive needs game.pool = 1");
     if(h.teacher.archive_young&&(h.pool_explore||!h.teacher.archive_adaptive))throw std::runtime_error("game.pool_archive_young = 1 needs game.pool_archive_adaptive = 1 and game.pool_explore = 0 (burst saves do not carry a frame count)");
     if(h.teacher.archive_keep_value&&(h.teacher.archive_young||!h.teacher.archive_adaptive))throw std::runtime_error("game.pool_archive_keep_value = 1 needs game.pool_archive_adaptive = 1 and game.pool_archive_young = 0");
     h.teacher.pool_count_share=fpt_evaluating?0:fpt_real(&smb_game_options,"pool_count_share",0,0,1);
@@ -1742,20 +1743,12 @@ static int fpt_archive_reset(Env* env) {
     } else g=teacher_sample(d->cdf,d->groups,u);
     smb_teacher_add(&d->selected[g],1);
     if(g<d->pool_start+32) {
-        if(h.teacher.pool_generate>0&&g>=d->pool_start) {   // a level start made by the game's own code
-            int st=g-d->pool_start;auto made=std::make_unique<SmbBankEntry>();made->flags=SMB_BANK_PRACTICE;made->scene.mask=0;made->stage=(uint32_t)st;
-            int half=h.teacher.pool_generate_halfway>0&&h.teacher.gen_has_half[st]&&(float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f)<(float)h.teacher.pool_generate_halfway;
-            if(!(half?fpt_generate_take_half(h,st,&e->rng,&made->scene.initial):fpt_generate_take(h,st,&e->rng,&made->scene.initial)))throw std::runtime_error("game.pool_generate: the game's own load failed");
-            e->scene=0;env->arrive_start=1;int fault=smb_teacher_practice_start(env,env->state,d,&h.game,made.get(),g);env->arrive_start=0;
-            if(half){env->gen_half=1;env->teacher_pending=0;__atomic_fetch_add(&h.teacher.gen_half_starts,(uint64_t)1,__ATOMIC_RELAXED);}   // practice only: no attempt, win or score for the group
-            else __atomic_fetch_add(&h.teacher.gen_starts,(uint64_t)1,__ATOMIC_RELAXED);
-            return fault;
-        }
-        if(h.teacher.pool_arrive>0&&g>=d->pool_start) {   // the fresh start and each stored arrival are equally likely
+        if(h.teacher.pool_arrive>0&&g>d->pool_start) {   // Craftax-style real arrivals first, synthetic fallback while ring warms up
             int st=g-d->pool_start;SmbBankEntry arrived{};int have=0;
             {
                 std::lock_guard<std::mutex> guard(h.teacher.archive_lock);uint32_t f=h.teacher.arrival_filled[st];
-                if(f&&smb_random(&e->rng)%(f+1)) {
+                int take_real=(f>=8)||(f>0&&(smb_random(&e->rng)&1));
+                if(take_real) {
                     arrived.flags=SMB_BANK_PRACTICE;arrived.scene.mask=0;arrived.stage=(uint32_t)st;
                     arrived.scene.initial=h.teacher.arrivals[(size_t)st*SMB_ARRIVE_RING+smb_random(&e->rng)%f];have=1;
                 }
@@ -1764,6 +1757,15 @@ static int fpt_archive_reset(Env* env) {
                 e->scene=0;env->arrive_start=1;int fault=smb_teacher_practice_start(env,env->state,d,&h.game,&arrived,g);env->arrive_start=0;
                 __atomic_fetch_add(&h.teacher.arrival_starts,(uint64_t)1,__ATOMIC_RELAXED);return fault;
             }
+        }
+        if(h.teacher.pool_generate>0&&g>=d->pool_start) {   // synthetic fallback (and stage 0 = 1-1) made by the game's own code
+            int st=g-d->pool_start;auto made=std::make_unique<SmbBankEntry>();made->flags=SMB_BANK_PRACTICE;made->scene.mask=0;made->stage=(uint32_t)st;
+            int half=h.teacher.pool_generate_halfway>0&&h.teacher.gen_has_half[st]&&(float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f)<(float)h.teacher.pool_generate_halfway;
+            if(!(half?fpt_generate_take_half(h,st,&e->rng,&made->scene.initial):fpt_generate_take(h,st,&e->rng,&made->scene.initial)))throw std::runtime_error("game.pool_generate: the game's own load failed");
+            e->scene=0;env->arrive_start=1;int fault=smb_teacher_practice_start(env,env->state,d,&h.game,made.get(),g);env->arrive_start=0;
+            if(half){env->gen_half=1;env->teacher_pending=0;__atomic_fetch_add(&h.teacher.gen_half_starts,(uint64_t)1,__ATOMIC_RELAXED);}   // practice only: no attempt, win or score for the group
+            else __atomic_fetch_add(&h.teacher.gen_starts,(uint64_t)1,__ATOMIC_RELAXED);
+            return fault;
         }
         e->scene=d->offsets[g]+smb_random(&e->rng)%(d->offsets[g+1]-d->offsets[g]);
         return smb_teacher_practice_start(env,env->state,d,&h.game,h.runtime_bank.data(),g);
@@ -1822,6 +1824,7 @@ void puf_reset(Env* env) {
     if(t.enabled&&env->is_practice)guard=std::shared_lock<std::shared_mutex>(t.cpu_cdf);
     if((fpt_host->backward.enabled&&env->is_practice)?fpt_backward_reset(env):(t.archive&&env->is_practice)?fpt_archive_reset(env):fpt_reset_state(env,env->state,&fpt_host->task,&fpt_host->time,fpt_host->runtime_bank.data(),
         fpt_host->eligible.data(),(int)fpt_host->eligible.size(),fpt_host->table.data(),&fpt_host->curriculum,&fpt_host->game,&fpt_host->practice,&t.device))throw std::runtime_error("FPG timing reset fault");
+    env->arrive_stage=(int)env->state->ram[0x75f]*4+(int)env->state->ram[0x75c];
     // Pool mode, game.pool_jitter = N > 0: half of the practice starts first play up to N frames of random buttons
     // (each held 4 frames), so starts exist off the reference route's exact line. Undone if Mario leaves normal play.
     // pool_explore = 2 (Go-Explore): the starts drawn by the count weight (pool_count_share) burst for exactly pool_jitter
@@ -1964,6 +1967,18 @@ void puf_step(Env* env) {
         if(smb_native_frame(env->state,world,buttons))throw std::runtime_error("FPG timing simulation fault");
         float r=smb_after_frame(env,env->state,&fpt_host->task,&fpt_host->time,&fpt_host->curriculum,fpt_host->table.data(),&fpt_host->game,&fpt_host->practice,&fpt_host->teacher.device);
         reward=k?reward+r:r;done=env->episode.status!=SMB_EPISODE_ACTIVE;
+        if(!done&&fpt_host->teacher.pool_arrive>0&&fpt_host->teacher.archive&&(env->pool_cont||!env->is_practice)) {
+            const uint8_t* mm=env->state->ram;int cur_st=(int)mm[0x75f]*4+(int)mm[0x75c];
+            if(cur_st!=env->arrive_stage&&cur_st>0&&cur_st<32&&fpt_gen_control(mm)) {
+                env->arrive_stage=cur_st;auto& tt=fpt_host->teacher;
+                if(tt.pool_arrive>=1||(float)(smb_random(&env->episode.rng)>>8)*(1.0f/16777216.0f)<(float)tt.pool_arrive) {
+                    std::lock_guard<std::mutex> guard(tt.archive_lock);
+                    tt.arrivals[(size_t)cur_st*SMB_ARRIVE_RING+(tt.arrival_next[cur_st]++%SMB_ARRIVE_RING)]=*env->state;
+                    if(tt.arrival_filled[cur_st]<SMB_ARRIVE_RING)tt.arrival_filled[cur_st]++;
+                    __atomic_fetch_add(&tt.archive_arrivals,(uint64_t)1,__ATOMIC_RELAXED);
+                }
+            }
+        }
     }
     if(env->bw_on&&env->is_practice) {   // game.backward: early termination against the demonstration, then the outcome
         auto& B=fpt_host->backward;auto& D=B.demos[env->bw_demo];env->bw_return+=reward;env->bw_steps++;
@@ -1986,7 +2001,7 @@ void puf_step(Env* env) {
     }
     if(fpt_host->teacher.pool&&env->is_practice&&!env->gen_half)fpt_pool_account(env,reward,done);
     if(fpt_host->teacher.archive&&env->is_practice)fpt_archive_step(env,done);
-    if(done&&fpt_host->teacher.pool_arrive>0&&fpt_host->teacher.archive&&env->is_practice&&env->episode.status==SMB_EPISODE_SUCCESS)fpt_archive_arrive(env,world);
+    if(done&&!env->pool_cont&&fpt_host->teacher.pool_arrive>0&&fpt_host->teacher.archive&&env->is_practice&&env->episode.status==SMB_EPISODE_SUCCESS)fpt_archive_arrive(env,world);
     if(done){env->boundary_reached=1;puf_reset(env);}
     else {
         float* ob=env->agents[0].observations;auto& tt=fpt_host->teacher;
