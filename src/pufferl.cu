@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -305,6 +306,7 @@ typedef struct {
     float momentum;
     int minibatch_size;
     float replay_ratio;
+    bool shuffle_agents;
     long total_timesteps;
     float max_grad_norm;
     float clip_coef;
@@ -548,7 +550,9 @@ typedef struct PuffeRL {
     RolloutBuf train_rollouts;  // Pre-allocated transposed copy for train_impl
     EnvBuf env;
     TrainGraph train_buf;
-    Prec train_state;  // (L, A, H) carry in env order; graph reads with dest_off
+    Prec train_state; // carry in shuffled training order
+    int* h_perm;
+    Int d_perm;
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
     cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
@@ -1458,36 +1462,40 @@ static Float slice_rows(Float p, int off, int n) {
     return out;
 }
 
-// Transpose (A, B, C) → (B, A, C). Sequential, coalesced on dest rows.
-// Two types: actions are float32 (large discrete IDs); everything else is Prec.
-__global__ void transpose_102(precision_t* dst, const precision_t* src,
-        int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
+// Recreate the same independent Fisher-Yates draw on resume without saving RNG state.
+static void epoch_permutation(int* perm, int rows, const Hypers* h, int learner, uint64_t epoch) {
+    for (int b = 0; b < rows; b++) perm[b] = b;
+    if (!h->shuffle_agents) return;
+    std::seed_seq seed{(unsigned)h->seed, (unsigned)h->rank, (unsigned)learner,
+        (unsigned)epoch, (unsigned)(epoch >> 32)};
+    std::mt19937 rng(seed);
+    for (int b = rows - 1; b > 0; b--) {
+        int j = std::uniform_int_distribution<int>(0, b)(rng);
+        std::swap(perm[b], perm[j]);
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
 }
 
-#if !defined(PRECISION_FLOAT)
-__global__ void transpose_102(float* dst, const float* src, int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
-    }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
+// Grid y is time. Only real rows are written. Keep full rollout offsets wide
+// even when a single timestep fits in 32 bits.
+template <typename Elem>
+__global__ void transpose_102(Elem* dst, const Elem* src, const int* perm,
+        int rows, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    int b = i / width, c = i % width;
+    int row = perm[b];
+    int t = blockIdx.y;
+    dst[((long)b * gridDim.y + t) * width + c] = src[((long)t * rows + row) * width + c];
 }
-#endif
+
+__global__ void gather_train_state(Prec dst, Prec src, const int* perm, int rows) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int H = dst.shape[2], B = dst.shape[1];
+    if (i >= rows * H) return;
+    int b = i / H, h = i % H;
+    dst.data[state_elem_idx(blockIdx.y, B, b, h, H)] =
+        src.data[state_elem_idx(blockIdx.y, B, perm[b], h, H)];
+}
 
 // Cosine decay base → min over t in [0, T). Double for t/T (float loses
 // precision past 2^24). Caller passes epoch and total train epochs.
@@ -1522,25 +1530,17 @@ static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
 
     int T = src.observations.shape[0];
     int B = src.observations.shape[1];
-    int obs_size = (int)src.observations.shape[2];
-    int num_atns = (int)src.actions.shape[2];
-    transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
-        rollouts->observations.data, src.observations.data, T, B, obs_size);
-    transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
-        rollouts->actions.data, src.actions.data, T, B, num_atns);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->logprobs.data, src.logprobs.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->rewards.data, src.rewards.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->terminals.data, src.terminals.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->values.data, src.values.data, T, B, 1);
-    if (src.action_mask.data) {
-        int mask_c = src.action_mask.shape[2];
-        transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
-            rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
-    }
+    auto transpose = [&](auto dst, auto input, int width) {
+        dim3 grid(grid_size(B * width), T);
+        transpose_102<<<grid, BLOCK_SIZE, 0, stream>>>(dst, input, pufferl->d_perm.data, B, width);
+    };
+    transpose(rollouts->observations.data, src.observations.data, src.observations.shape[2]);
+    transpose(rollouts->actions.data, src.actions.data, src.actions.shape[2]);
+    transpose(rollouts->logprobs.data, src.logprobs.data, 1);
+    transpose(rollouts->rewards.data, src.rewards.data, 1);
+    transpose(rollouts->terminals.data, src.terminals.data, 1);
+    transpose(rollouts->values.data, src.values.data, 1);
+    if (src.action_mask.data) transpose(rollouts->action_mask.data, src.action_mask.data, src.action_mask.shape[2]);
 
     if (hypers->reward_clip > 0.0f) {
         clamp_precision_kernel<<<grid_size(
@@ -1549,7 +1549,7 @@ static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
             numel(rollouts->rewards.shape));
     }
     if (pufferl->rnd) {
-        rnd_train_epoch(pufferl->rnd, rollouts, B, stream);
+        rnd_train_epoch(pufferl->rnd, rollouts, B, stream, pufferl->d_perm.data);
     }
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
@@ -1557,9 +1557,9 @@ static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
             numel(pufferl->train_state.shape) * sizeof(precision_t), stream);
     } else {
         Prec slot_st = init_slot(src.initial_states, slot);
-        cudaMemcpyAsync(pufferl->train_state.data, slot_st.data,
-            numel(pufferl->train_state.shape) * sizeof(precision_t),
-            cudaMemcpyDeviceToDevice, stream);
+        dim3 grid(grid_size(B * slot_st.shape[2]), slot_st.shape[0]);
+        gather_train_state<<<grid, BLOCK_SIZE, 0, stream>>>(
+            pufferl->train_state, slot_st, pufferl->d_perm.data, B);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
 }
@@ -1698,6 +1698,12 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
     bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
     profile_begin("train_forward_backward", hypers->profile);
+    // Mario has one learner per rank. The stream sync completes the upload
+    // before the pinned buffer is reused, including on graph replay.
+    epoch_permutation(pufferl->h_perm, hypers->total_agents, hypers, 0, pufferl->epoch);
+    if (cudaMemcpyAsync(pufferl->d_perm.data, pufferl->h_perm,
+            hypers->total_agents * sizeof(int), cudaMemcpyHostToDevice, train_stream) != cudaSuccess)
+        throw std::runtime_error("Cannot upload learner permutation");
     // Dynamic RND launches precede capture and every replay on this stream.
     if (pufferl->rnd) {
         prepare_epoch(pufferl, src, slot, train_stream);
@@ -1879,6 +1885,8 @@ static void master_weights_setup(Float* mw, Prec* param,
 }
 
 PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
+    double shuffle = puf_ini_get(ini, "train", "shuffle_agents");
+    assert(shuffle == 0 || shuffle == 1);
     Hypers hypers = {
         .horizon = puf_ini_get(ini, "train", "horizon"),
         .total_agents = puf_ini_get(ini, "vec", "total_agents"),
@@ -1891,6 +1899,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .momentum = puf_ini_get(ini, "train", "momentum"),
         .minibatch_size = puf_ini_get(ini, "train", "minibatch_size"),
         .replay_ratio = puf_ini_get(ini, "train", "replay_ratio"),
+        .shuffle_agents = shuffle != 0,
         .total_timesteps = puf_ini_get(ini, "train", "total_timesteps"),
         .max_grad_norm = puf_ini_get(ini, "train", "max_grad_norm"),
         .clip_coef = puf_ini_get(ini, "train", "clip_coef"),
@@ -2105,6 +2114,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         acts, total_agents, horizon, input_size, num_action_heads, vec->mask_size);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
+    if (cudaMallocHost(&pufferl->h_perm, total_agents * sizeof(int)) != cudaSuccess)
+        throw std::runtime_error("Cannot pin learner permutation");
+    pufferl->d_perm = {.shape = {total_agents}};
+    alloc_register(acts, &pufferl->d_perm);
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
     alloc_register(acts, &pufferl->train_state);
 
@@ -2228,6 +2241,7 @@ void close_pufferl(PuffeRL* p) {
     }
     nvmlShutdown();
     env_close(p->vec);
+    cudaFreeHost(p->h_perm);
 }
 
 // Dashboard
@@ -2561,14 +2575,16 @@ static void log_history_bin_mean(PufLogHistory* h, const char* key,
     int out_idx = 0;
     int bin_n = 0;
     double bin_sum = 0;
-    double fallback = dict_get(&h->items[0], key);
+    double fallback = dict_get(&h->items[h->size - 1], key);
     double next_bin = final_steps / (points - 1);
     for (int i = 0; i < h->size; i++) {
         Dict* log = &h->items[i];
-        bin_sum += dict_get(log, key);
+        DictItem* value = dict_find(log, key);
+        if (!value) continue;
+        bin_sum += value->value;
         bin_n++;
         double steps = dict_get(log, "agent_steps");
-        if (steps < next_bin || out_idx >= points - 1) {
+        if ((steps < next_bin && h->size - i > points - out_idx) || out_idx >= points - 1) {
             continue;
         }
         fallback = bin_n ? bin_sum / bin_n : fallback;
@@ -2623,16 +2639,10 @@ typedef struct {
     int games;
 } EvalResult;
 
-#define TRAIN_RESULT_MAX_POINTS 64
-typedef struct {
-    float score;
-    float cost;
-    float steps;
-    int points;
-    float scores[TRAIN_RESULT_MAX_POINTS];
-    float costs[TRAIN_RESULT_MAX_POINTS];
-    float step_points[TRAIN_RESULT_MAX_POINTS];
-} TrainResult;
+#include "sweep_history.h"
+static_assert(offsetof(TrainResult, outcome) == 784, "Mario sweep_worker.py result ABI");
+constexpr size_t TRAIN_RESULT_BYTES = offsetof(TrainResult, outcome) + sizeof(int);
+static_assert(TRAIN_RESULT_BYTES <= PIPE_BUF, "sweep workers write results atomically");
 
 #define EVAL_RENDER 0
 #define EVAL_SCORE 1
@@ -2689,9 +2699,85 @@ typedef struct {
     pid_t pid;
     float* sample;
     TrainResult result;
+    char log[544];  // the worker's stderr; kept only if it fails
 } SweepJob;
 
-void run_sweep(Ini* ini, const char* exe_path) {
+// The parent waits for exit before reading. Use an unlinked file for curves
+// that could fill a pipe and block the worker before it exits.
+static void sweep_result_channel(int fds[2], bool extended) {
+    if (!extended) {
+        if (pipe(fds)) { perror("sweep pipe"); exit(1); }
+        return;
+    }
+    FILE* tmp = tmpfile();
+    if (!tmp) { perror("sweep result"); exit(1); }
+    fds[0] = dup(fileno(tmp));
+    fds[1] = dup(fileno(tmp));
+    fclose(tmp);
+    if (fds[0] < 0 || fds[1] < 0) { perror("sweep result dup"); exit(1); }
+}
+
+static void sweep_send_result(int fd, const TrainResult* result, bool native) {
+    size_t bytes = native ? TRAIN_RESULT_BYTES : offsetof(TrainResult, outcome);
+    size_t extra = native ? sweep_extra_bytes(result->points) : 0;
+    if (write(fd, result, bytes) != (ssize_t)bytes ||
+            (extra && write(fd, result->extra, extra) != (ssize_t)extra)) {
+        perror("sweep result write");
+        exit(1);
+    }
+}
+
+static bool sweep_read_result(int fd, TrainResult* result, int downsample, bool extended) {
+    if (extended && lseek(fd, 0, SEEK_SET) < 0) return false;
+    *result = {};
+    ssize_t bytes = read(fd, result, TRAIN_RESULT_BYTES);
+    if (bytes != TRAIN_RESULT_BYTES && bytes != offsetof(TrainResult, outcome)) return false;
+    size_t extra = sweep_extra_bytes(result->points);
+    if (extra) {
+        if (!extended || result->points > downsample) return false;
+        sweep_reserve_curve(result);
+        if (read(fd, result->extra, extra) != (ssize_t)extra) return false;
+    }
+    return puf_sweep_valid_result(result);
+}
+
+static void sweep_observe_trial(ProteinSweep* protein, const float* values, const TrainResult* result) {
+    SweepSpace* space = protein->space;
+    float normalized[space->num];
+    for (int idx = 0; idx < space->num - space->fixed_budget; ++idx) {
+        normalized[idx] = space_normalize(&space->spaces[idx], values[idx]);
+        assert(isfinite(normalized[idx]) && normalized[idx] >= -1 && normalized[idx] <= 1);
+    }
+    int budget = space->cost_idx;
+    if (space->fixed_budget) normalized[budget] = 1;
+    if (result->outcome == TRIAL_FAILED) {
+        protein_sweep_observe(protein, normalized, NAN, result->cost, 1);
+        return;
+    }
+    for (int idx = 0; idx < result->points; ++idx) {
+        // Observations may precede the minimum *suggestible* budget. Only
+        // candidates are bounded. Clipping here would collapse early bins.
+        SweepPoint point = sweep_point(result, idx);
+        if (budget >= 0 && point.steps > 0)
+            normalized[budget] = space_normalize(&space->spaces[budget], point.steps);
+        protein_sweep_observe(protein, normalized, point.score, point.cost, 0, idx == result->points - 1);
+    }
+}
+
+static void sweep_replay_observation(void* context, const float* values,
+        const TrainResult* result, int run, int issued) {
+    auto* protein = (ProteinSweep*)context;
+    if (!issued && run > protein->suggestion_idx)
+        protein_sweep_restore_suggestions(protein, run);
+    // Recreate the launch/finish interleaving, including the GP optimizer,
+    // random streams and moving cost threshold. Run zero is the INI default.
+    float scratch[protein->dim];
+    while (protein->suggestion_idx < issued - 1)
+        protein_sweep_suggest(protein, scratch, protein->space->fixed_budget ? 1.f : NAN);
+    sweep_observe_trial(protein, values, result);
+}
+
+void run_sweep(Ini* ini, const char* exe_path, const char* config_path) {
     // Build SweepSpace + param map from [sweep.<section>.<key>] sections.
     const char* goal = puf_ini_get_str(ini, "sweep", "goal");
     assert((strcmp(goal, "maximize") == 0 || strcmp(goal, "minimize") == 0)
@@ -2739,6 +2825,26 @@ void run_sweep(Ini* ini, const char* exe_path) {
 
         float min_v = dict_get(dict, "min");
         float max_v = dict_get(dict, "max");
+        DictItem* step_item = dict_find(dict, "step");
+        double step_value = step_item ? step_item->value : 0;
+        assert(!step_item || !step_item->str || puf_ini_parse_val(step_item->str, &step_value));
+        float step = step_value;
+        assert(isfinite(step) && step >= 0 && (!step_value || step > 0)
+            && "sweep step must be finite, nonnegative and representable as float");
+        if (step) {
+            assert(type == SPACE_LINEAR && !is_integer && "sweep step requires uniform");
+            assert((min_v == max_v || (min_v + step > min_v && max_v - step < max_v))
+                && "sweep step must separate adjacent float values");
+            float intervals = (max_v - min_v) / step;
+            assert(isfinite(intervals) && intervals >= 0
+                && fabsf(intervals - roundf(intervals)) <= 4 * FLT_EPSILON * fmaxf(1, intervals)
+                && "sweep range must contain a whole number of steps");
+        }
+        if (min_v == max_v) {
+            assert((float)puf_ini_get(ini, params[n_params].section,
+                params[n_params].key) == min_v && "fixed sweep range must match config");
+            continue;
+        }
         const char* scale_s = dict_get_str(dict, "scale");
         float scale;
         if (strcmp(scale_s, "auto") == 0) {
@@ -2752,13 +2858,22 @@ void run_sweep(Ini* ini, const char* exe_path) {
         }
 
         space->spaces[n_params] = (Space){
-            .type = type, .min = min_v, .max = max_v, .scale = scale, .is_integer = is_integer};
+            .type = type, .min = min_v, .max = max_v, .scale = scale,
+            .is_integer = is_integer, .step = step};
         if (strcmp(dict->name, "sweep.train.total_timesteps") == 0) {
             space->cost_idx = n_params;
         }
         n_params++;
     }
     space->num = n_params;
+    assert(n_params > 0 && "sweep requires at least one varying parameter; use train otherwise");
+    if (space->cost_idx < 0) {
+        // Fit learning curves at actual progress, but only propose full-budget trials.
+        space->fixed_budget = true;
+        space->cost_idx = space->num++;
+        space->spaces[n_params] = {.type = SPACE_LINEAR, .min = 0,
+            .max = (float)puf_ini_get(ini, "train", "total_timesteps")};
+    }
 
     int max_runs = puf_ini_get(ini, "sweep", "max_runs");
     int downsample = puf_ini_get(ini, "sweep", "downsample");
@@ -2769,10 +2884,14 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int use_logit = strcmp(metric_dist, "logit") == 0;
     float max_cost = puf_ini_get(ini, "sweep", "max_suggestion_cost");
     float early_stop_quantile = puf_ini_get(ini, "sweep", "early_stop_quantile");
+    assert(isfinite(early_stop_quantile) && early_stop_quantile <= 1);
     assert(max_runs >= 1 && "sweep.max_runs must be >= 1");
-    assert(downsample >= 1 && downsample <= TRAIN_RESULT_MAX_POINTS
-        && "sweep.downsample must be in [1, TRAIN_RESULT_MAX_POINTS]");
-    int success_cap = (int)fmaxf((float)(max_runs * downsample * 2), 8192.0f);
+    assert(downsample >= 1 && "sweep.downsample must be positive");
+    bool extended = downsample > TRAIN_RESULT_INLINE_POINTS;
+    // A previous session can have a higher downsample setting.
+    int per_run = max(downsample, TRAIN_RESULT_INLINE_POINTS);
+    assert(max_runs <= INT_MAX / per_run);
+    int success_cap = max(max_runs * per_run, 8192);
 
     // GPU packing: each trial is a full train (launch_train) that may itself
     // use train.gpus for NCCL DP. Concurrent trials = sweep_gpus / train_gpus
@@ -2796,7 +2915,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
         .optimizer_reset_frequency = 50,
         .gp_max_obs = 750,
         .infer_batch_size = 4096,
-        .use_success_prob = downsample == 1,
+        .use_success_prob = 1,
         .prune_pareto = prune_pareto,
         .use_logit = use_logit,
         .global_search_scale = 1.0f,
@@ -2818,6 +2937,34 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int next_run_id = 0;
     int completed = 0;
     int active = 0;
+    FILE* history = NULL;
+    const char* history_path = puf_ini_get_str(ini, "sweep", "history_path");
+    // history_path = None still records every trial: an automatic per-sweep file under the log dir
+    // (resume by pointing history_path at it).
+    char auto_history[512];
+    if (!strcmp(history_path, "None") || !*history_path) {
+        snprintf(auto_history, sizeof(auto_history), "%s/%s/sweep_%ld_%d.history",
+            puf_ini_get_str(ini, "base", "log_dir"), puf_ini_get_str(ini, "base", "env_name"), (long)time(NULL), getpid());
+        history_path = auto_history;
+    }
+    {
+        PufSweepHistoryParam* defs = (PufSweepHistoryParam*)calloc(n_params, sizeof(*defs));
+        for (int i = 0; i < n_params; i++) {
+            snprintf(defs[i].key, sizeof(defs[i].key), "%s.%s", params[i].section, params[i].key);
+            char section[160]; snprintf(section, sizeof(section), "sweep.%s", defs[i].key);
+            snprintf(defs[i].distribution, sizeof(defs[i].distribution), "%s",
+                puf_ini_get_str(ini, section, "distribution"));
+            defs[i].min = space->spaces[i].min;
+            defs[i].max = space->spaces[i].max;
+        }
+        history = puf_sweep_history_open(history_path, defs, n_params,
+            sweep_replay_observation, protein, &completed, &next_run_id);
+        free(defs);
+        printf("sweep restored completed=%d observations=%d next_run=%d total_target=%d history=%s\n",
+            completed, protein->succ_n, next_run_id, max_runs, history_path);
+    }
+    printf("sweep objective=%s goal=%s trials=%d\n",
+        puf_ini_get_str(ini, "sweep", "metric"), goal, max_runs);
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
@@ -2829,7 +2976,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
 
             ProteinSweepInfo info = {0};
             if (!next_run_id) {
-                for (int j = 0; j < space->num; j++) {
+                for (int j = 0; j < n_params; j++) {
                     float val = puf_ini_get(ini, params[j].section, params[j].key);
                     float norm = space_normalize(&space->spaces[j], val);
                     if (!(isfinite(norm) && norm >= -1.0f && norm <= 1.0f)) {
@@ -2841,8 +2988,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
                     samples[j] = norm;
                 }
             } else {
-                // Invalid jobs die and produce "fail" obs
-                info = protein_sweep_suggest(protein, samples, NAN);
+                info = protein_sweep_suggest(protein, samples, space->fixed_budget ? 1.f : NAN);
             }
 
             SweepJob job = {
@@ -2852,10 +2998,10 @@ void run_sweep(Ini* ini, const char* exe_path) {
                 .pareto = info.n_pareto,
                 .sample = samples + (size_t)(i + 1) * space->num,
             };
-            memcpy(job.sample, samples, space->num * sizeof(float));
-
-            for (int p = 0; p < space->num; p++) {
-                float val = space_unnormalize(&space->spaces[p], samples[p]);
+            for (int p = 0; p < n_params; p++) {
+                Space* range = &space->spaces[p];
+                float val = space_unnormalize(range, samples[p]);
+                job.sample[p] = val = fminf(range->max, fmaxf(range->min, val));
                 char buf[64];
                 snprintf(buf, sizeof(buf), "%.9g", val);
                 char key[256];
@@ -2871,21 +3017,32 @@ void run_sweep(Ini* ini, const char* exe_path) {
             // Spawn train: result pipe + full ini as section.key=value argv.
             // Child may NCCL-fork again if train.gpus > 1.
             int pipefd[2];
-            assert(pipe(pipefd) == 0);
+            sweep_result_channel(pipefd, extended);
             char buf[64];
             snprintf(buf, sizeof(buf), "%d", i * train_gpus);
             puf_ini_put(ini, "base.gpu_offset", buf);
             snprintf(buf, sizeof(buf), "%d", pipefd[1]);
             puf_ini_put(ini, "base.result_fd", buf);
+            {
+                char model[128];
+                snprintf(model, sizeof(model), "%d,%.9g,%.9g,%.9g,%.9g", protein->cm_fitted,
+                    protein->cm_A, protein->cm_B, protein->cm_upper, protein->cm_max_score);
+                puf_ini_put(ini, "sweep.stop_model", model);
+            }
 
             int nkeys = 0;
             for (int s = 0; s < ini->num_sections; s++) {
                 nkeys += ini->sections[s].size;
             }
-            char** argv = (char**)calloc(nkeys + 3, sizeof(char*));
+            char** argv = (char**)calloc(nkeys + 4, sizeof(char*));
             argv[0] = (char*)exe_path;
             argv[1] = (char*)"train";
             int argc = 2;
+            if (config_path) {
+                size_t n = strlen(config_path) + 10;
+                argv[argc] = (char*)malloc(n);
+                snprintf(argv[argc++], n, "--config=%s", config_path);
+            }
             char full_key[PUF_DICT_MAX_KEY * 2];
             char val[128];
             for (int s = 0; s < ini->num_sections; s++) {
@@ -2910,8 +3067,14 @@ void run_sweep(Ini* ini, const char* exe_path) {
             posix_spawn_file_actions_t actions;
             posix_spawn_file_actions_init(&actions);
             posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-            posix_spawn_file_actions_addopen(
-                &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+            // Each worker's stderr goes to <log_dir>/<env>/<run_id>.err, kept only if the trial fails.
+            char err_dir[400];
+            snprintf(err_dir, sizeof(err_dir), "%s/%s", puf_ini_get_str(ini, "base", "log_dir"),
+                puf_ini_get_str(ini, "base", "env_name"));
+            mkdir_p(err_dir);
+            snprintf(job.log, sizeof(job.log), "%s/%s.err", err_dir, run_id);
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, job.log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
             assert(posix_spawnp(&job.pid, exe_path, &actions, NULL, argv, environ) == 0
                 && "posix_spawn train failed");
             posix_spawn_file_actions_destroy(&actions);
@@ -2940,35 +3103,106 @@ void run_sweep(Ini* ini, const char* exe_path) {
             }
         }
         assert(job && "waitpid reaped unknown child");
-        int nread = (int)read(job->fd, &job->result, sizeof(job->result));
+        bool valid = WIFEXITED(status) && !WEXITSTATUS(status) &&
+            sweep_read_result(job->fd, &job->result, downsample, extended);
         close(job->fd);
         job->pid = 0;
         active--;
-
-        if (nread != (int)sizeof(job->result)
-                || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            fprintf(stderr, "sweep worker run=%d failed; marking sample bad\n",
-                job->run);
-            protein_sweep_observe(protein, job->sample, NAN, max_cost, 1);
+        if (!valid || job->result.outcome == TRIAL_FAILED) {
+            fprintf(stderr, "sweep worker run=%d failed; marking sample bad. Log %s:\n", job->run, job->log);
+            FILE* err = fopen(job->log, "r");
+            if (err) {
+                char lines[5][256] = {{0}}; int count = 0;
+                while (fgets(lines[count % 5], sizeof(lines[0]), err)) count++;
+                for (int k = count > 5 ? count - 5 : 0; k < count; k++) fprintf(stderr, "    %s", lines[k % 5]);
+                fclose(err);
+            }
+            if (!valid) {
+                free(job->result.extra);
+                job->result = {.score = NAN, .cost = max_cost, .outcome = TRIAL_FAILED};
+            }
+            sweep_observe_trial(protein, job->sample, &job->result);
+            puf_sweep_history_append(history, job->run, next_run_id, job->sample, n_params, &job->result);
             assert(++failed_workers <= 1000 && "too many failed sweep workers");
             continue;
         }
-        // points[]: learning-curve downsample, or 1 final score (e.g. selfplay).
-        for (int pi = 0; pi < job->result.points; pi++) {
-            protein_sweep_observe(protein, job->sample,
-                job->result.scores[pi], job->result.costs[pi], 0);
-        }
-        printf("sweep run=%d score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
+        unlink(job->log);
+        sweep_observe_trial(protein, job->sample, &job->result);
+        puf_sweep_history_append(history, job->run, next_run_id, job->sample, n_params, &job->result);
+        free(job->result.extra);
+        printf("sweep run=%d score=%.9f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d points=%d pruned=%d\n",
             job->run, job->result.score, job->result.cost, job->result.steps,
-            job->random, job->gp_obs, job->pareto);
+            job->random, job->gp_obs, job->pareto, job->result.points, job->result.outcome == TRIAL_PRUNED);
         completed++;
     }
+    if (history) fclose(history);
 }
 
 // Sweep objective: bare names → env/<name>; keys with '/' used as-is.
 static void sweep_metric_key(Ini* ini, char* buf, size_t n) {
     const char* metric = puf_ini_get_str(ini, "sweep", "metric");
     snprintf(buf, n, "%s%s", strchr(metric, '/') ? "" : "env/", metric);
+}
+
+struct SweepStop {
+    SweepSpace space;
+    ProteinSweep model;
+    float metrics[30];
+    int count;
+    bool native;
+    int* vote;
+};
+
+static void sweep_stop_init(SweepStop* stop, Ini* ini, bool final_only, const char* key) {
+    double snapshot[5];
+    if (puf_ini_get(ini, "base", "result_fd") <= 0 ||
+            puf_ini_get_list(ini, "sweep", "stop_model", snapshot, 5) != 5) return;
+    stop->native = true;
+    if (final_only || !strncmp(key, "eval/", 5) || !strncmp(key, "selfplay/", 9)) return;
+    stop->space.optimize_direction = !strcmp(puf_ini_get_str(ini, "sweep", "goal"), "minimize") ? -1 : 1;
+    auto& model = stop->model;
+    model.space = &stop->space;
+    model.use_logit = !strcmp(puf_ini_get_str(ini, "sweep", "metric_distribution"), "logit");
+    model.early_stop_quantile = puf_ini_get(ini, "sweep", "early_stop_quantile");
+    model.cm_fitted = snapshot[0] && model.early_stop_quantile > 0;
+    model.cm_A = snapshot[1];
+    model.cm_B = snapshot[2];
+    model.cm_upper = snapshot[3];
+    model.cm_max_score = snapshot[4];
+}
+
+static bool sweep_stop_metric(SweepStop* stop, double steps, double budget, float metric, float cost) {
+    if (!stop->model.cm_fitted || steps <= fmin(.20 * budget, 100000000.) ||
+            steps >= budget || !isfinite(metric)) return false;
+    stop->metrics[stop->count++ % 30] = metric;
+    int count = min(stop->count, 30);
+    double sum = 0;
+    for (int idx = 0; idx < count; ++idx) sum += stop->metrics[idx];
+    float mean = sum / count;
+    float best = stop->space.optimize_direction > 0 ? fmaxf(mean, metric) : fminf(mean, metric);
+    return protein_sweep_should_stop(&stop->model, best, cost);
+}
+
+// All DP ranks must take the same logging and exit branches, even when their
+// local clocks, completed episodes or loss values differ.
+static int sweep_sync(SweepStop* stop, PuffeRL* trainer, int decision) {
+    if (!stop->vote) return decision;
+    auto stream = trainer->train_stream;
+    cudaMemcpyAsync(stop->vote, &decision, sizeof(int), cudaMemcpyHostToDevice, stream);
+    ncclResult_t status = ncclAllReduce(stop->vote, stop->vote, 1, ncclInt, ncclMax,
+        trainer->nccl_comm, stream);
+    assert(status == ncclSuccess);
+    cudaMemcpyAsync(&decision, stop->vote, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    return decision;
+}
+
+static bool sweep_loss_failed(PuffeRL* trainer) {
+    float losses[NUM_LOSSES];
+    if (cudaMemcpy(losses, trainer->losses, sizeof(losses), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return true;
+    for (float loss : losses) if (!isfinite(loss)) return true;
+    return false;
 }
 
 // board!=NULL: merge env/* into train last_log (uptime + util/* stay frozen).
@@ -3214,6 +3448,13 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     puf_log_history_init(&log_history, (int)train_epochs + 1);
     TrainResult result = {0};
     char final_checkpoint[4096] = {0};
+    bool final_only = use_selfplay || puf_ini_get(ini, "base", "eval_episodes") > 0;
+    SweepStop sweep_stop{};
+    sweep_stop_init(&sweep_stop, ini, final_only, target_key);
+    if (sweep_stop.native && ctx->world_size > 1) {
+        cudaError_t status = cudaMalloc(&sweep_stop.vote, sizeof(int));
+        assert(status == cudaSuccess);
+    }
 
     for (long epoch = 0; epoch < train_epochs; epoch++) {
         if (pufferl->hypers.async) {
@@ -3251,6 +3492,18 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             train_impl(pufferl, NULL);
         }
 
+        bool log_due = !last_log.size || epoch == train_epochs - 1;
+        if (sweep_stop.native) {
+            log_due |= wall_clock() >= pufferl->last_log_time + 0.6;
+            int decision = sweep_sync(&sweep_stop, pufferl, sweep_loss_failed(pufferl) ? 2 : log_due);
+            if (decision == 2) {
+                result = {.score = NAN, .cost = (float)(wall_clock() - pufferl->start_time),
+                    .steps = (float)(pufferl->global_step * ctx->world_size), .outcome = TRIAL_FAILED};
+                fprintf(stderr, "sweep: non-finite or unreadable loss at %.0f steps\n", result.steps);
+                break;
+            }
+            log_due = decision != 0;
+        }
         char saved_checkpoint[4096] = {0};
         if (epoch == train_epochs - 1 || (checkpoint_interval > 0
                 && (epoch + 1) % checkpoint_interval == 0)) {
@@ -3284,10 +3537,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             }
         }
 
-        if (last_log.size && wall_clock()
-                < pufferl->last_log_time + 0.6 && epoch < train_epochs - 1) {
-            continue;
-        }
+        if (!log_due && (sweep_stop.native || wall_clock() < pufferl->last_log_time + 0.6)) continue;
 
         Dict new_log = {0};
         long global_step = pufferl->global_step;
@@ -3352,42 +3602,63 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_set(&last_log, "agent_steps", result.steps);
         }
         // Wait until the objective appears; do not treat negative values as missing.
-        if (episodes && dict_find(&new_log, target_key)) {
+        bool observed = episodes && dict_find(&new_log, target_key);
+        if (observed) {
             puf_log_history_add(&log_history, &last_log);
         }
+        if (sweep_stop.model.cm_fitted) {
+            bool prune = ctx->artifact_owner && observed && epoch + 1 < train_epochs &&
+                sweep_stop_metric(&sweep_stop, result.steps, pufferl->hypers.total_timesteps,
+                    dict_get(&new_log, target_key), result.cost);
+            if (sweep_sync(&sweep_stop, pufferl, prune)) {
+                result.outcome = TRIAL_PRUNED;
+                if (ctx->artifact_owner && !saved_checkpoint[0]) {
+                    snprintf(saved_checkpoint, sizeof(saved_checkpoint), "%s/%016ld.bin",
+                        checkpoint_dir, pufferl->global_step);
+                    puf_save_weights(pufferl, saved_checkpoint);
+#ifdef PUF_CHECKPOINT_HOOK
+                    PUF_CHECKPOINT_HOOK(saved_checkpoint, ini);
+#endif
+                }
+                final_checkpoint[0] = 0;
+            }
+        }
         dict_clear(&new_log);
+        if (result.outcome == TRIAL_PRUNED) break;
     }
-
-    // TrainResult curve: bin-mean over log_history (same as artifact metrics).
+    if (sweep_stop.vote) cudaFree(sweep_stop.vote);
+    if (result.outcome == TRIAL_FAILED) {
+        close_pufferl(pufferl);
+        return result;
+    }
     DictItem* target = dict_find(&last_log, target_key);
     result.score = target ? (float)target->value : 0;
 
-    int points = use_selfplay ? 1 : puf_ini_get(ini, "sweep", "downsample");
-    assert(points >= 1 && points <= TRAIN_RESULT_MAX_POINTS
-        && "sweep.downsample must be in [1, TRAIN_RESULT_MAX_POINTS]");
-    result.points = points;
+    int points = final_only ? 1 : puf_ini_get(ini, "sweep", "downsample");
+    assert(points >= 1 && "sweep.downsample must be positive");
+    result.points = min(points, max(1, log_history.size));
+    sweep_reserve_curve(&result);
 
-    if (log_history.size == 0 || points == 1) {
+    if (result.points == 1) {
         result.scores[0] = result.score;
         result.costs[0] = result.cost;
         result.step_points[0] = result.steps;
     } else {
-        double tmp[TRAIN_RESULT_MAX_POINTS];
-        log_history_bin_mean(&log_history, target_key, points, tmp);
-        for (int p = 0; p < points; p++) {
-            result.scores[p] = (float)tmp[p];
+        double* scores = (double*)calloc((size_t)result.points * 3, sizeof(double));
+        double* costs = scores + result.points;
+        double* steps = costs + result.points;
+        log_history_bin_mean(&log_history, target_key, result.points, scores);
+        log_history_bin_mean(&log_history, "uptime", result.points, costs);
+        log_history_bin_mean(&log_history, "agent_steps", result.points, steps);
+        int kept = 0;
+        for (int idx = 0; idx + 1 < result.points; ++idx) {
+            float step = steps[idx];
+            if (step >= result.steps || (kept && step <= sweep_point(&result, kept - 1).steps)) continue;
+            sweep_set_point(&result, kept++, {step, (float)scores[idx], (float)costs[idx]});
         }
-        log_history_bin_mean(&log_history, "uptime", points, tmp);
-        for (int p = 0; p < points; p++) {
-            result.costs[p] = (float)tmp[p];
-        }
-        log_history_bin_mean(&log_history, "agent_steps", points, tmp);
-        for (int p = 0; p < points; p++) {
-            result.step_points[p] = (float)tmp[p];
-        }
-        result.scores[points - 1] = result.score;
-        result.costs[points - 1] = result.cost;
-        result.step_points[points - 1] = result.steps;
+        free(scores);
+        sweep_set_point(&result, kept, {result.steps, result.score, result.cost});
+        result.points = kept + 1;
     }
 
     long bot_games = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_bot_games") : 0;
@@ -3419,7 +3690,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         PuffeRL* ep = eval_make(ini, &eval_ctx, EVAL_SCORE, 0);
         EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 1, 0, eval_episodes,
             &last_log, eval_epoch);
-        result.score = result.scores[result.points - 1] = r.score;
+        result.score = r.score;
+        sweep_set_point(&result, result.points - 1, {result.steps, result.score, result.cost});
         close_pufferl(ep);
     }
 
@@ -3650,7 +3922,8 @@ TrainResult launch_train(Ini* ini) {
     // Sweep parent reads this over the pipe; CLI train ignores (result_fd=0).
     int result_fd = puf_ini_get(ini, "base", "result_fd");
     if (result_fd > 0) {
-        assert(write(result_fd, &result, sizeof(result)) == sizeof(result));
+        DictItem* model = dict_find(puf_ini_section(ini, "sweep", 0), "stop_model");
+        sweep_send_result(result_fd, &result, model && model->len == 5);
         close(result_fd);
     }
     return result;
@@ -3698,9 +3971,15 @@ int main(int argc, char** argv) {
     int render = !headless;
 
     if (strcmp(mode, "train") == 0) {
-        launch_train(&ini);
+        TrainResult result = launch_train(&ini);
+        free(result.extra);
     } else if (strcmp(mode, "sweep") == 0) {
-        run_sweep(&ini, argv[0]);
+        const char* config_path = nullptr;
+        for (int i = 2; i < argc; ++i) {
+            if (!strncmp(argv[i], "--config=", 9)) config_path = argv[i] + 9;
+            else if (!strcmp(argv[i], "--config") && i + 1 < argc) config_path = argv[++i];
+        }
+        run_sweep(&ini, argv[0], config_path);
     } else if (strcmp(mode, "eval") == 0) {
         run_eval(&ini, &ctx, EVAL_SCORE, 1, render);
     } else if (strcmp(mode, "match") == 0) {

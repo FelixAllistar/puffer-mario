@@ -18,6 +18,7 @@ void puf_normal_init(Prec* dst, float std, ulong seed, cudaStream_t stream) {
 }
 
 #include "../ocean/mario_sim/encoder.cu"
+#include "../ocean/mario_sim/spatial_mixer.cu"
 #include "../ocean/mario_sim/rnd_features.cu"
 
 // train.rnd input features for this env (src/rnd.cu).
@@ -35,7 +36,8 @@ static void custom_rnd_features(float* x, const precision_t* obs, int n,
 
 // Override encoder vtable when this env has a custom net.
 static void create_custom_encoder(Encoder* enc) {
-    if(fpt_spatial)create_spatial_encoder(enc);
+    if(fpt_mixer)mario_mixer::configure(enc);
+    else if(fpt_spatial)create_spatial_encoder(enc);
     else create_fpt_encoder(enc);
 }
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the Mario trainer (OpenMP CPU simulator + CUDA PPO/RND trainer).
-# ./build.sh [OUT=puffer] [--debug] [--pgo-gen | --pgo-use | --test-spatial | --test-rnd]
+# ./build.sh [mario_sim] [OUT=puffer] [--float] [--debug] [--pgo-gen | --pgo-use | --test-spatial | --test-mixer | --test-rnd]
 # Needs ./setup.sh first (generates the recompiled game from your ROM).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,10 +10,14 @@ TARGET=cpu
 LOGIC=build/mario_sim/runtime/logic_cpu.a
 SOURCE=src/pufferl.cu
 MAIN=(-DPUFFERLIB_BUILD_MAIN)
+PRECISION=()
 for arg in "$@"; do
     case $arg in
+        mario_sim) ;;
+        --float) PRECISION=(-DPRECISION_FLOAT) ;;
         --pgo-gen) TARGET=pgo-gen ;;
         --pgo-use) TARGET=pgo-use; LOGIC=build/mario_sim/runtime/pgo/use/logic_cpu.a ;;
+        --test-mixer) SOURCE=ocean/mario_sim/test_mario_mixer.cu; OUT=build/test_mario_mixer; PRECISION=(-DPRECISION_FLOAT); MAIN=() ;;
         --test-rnd)
             SOURCE=ocean/mario_sim/test_rnd_parity.cu
             OUT=build/test_rnd_parity
@@ -78,7 +82,7 @@ $NVCC "${NVCC_OPT[@]}" -arch="$ARCH" -std=c++17 \
     -I. -Isrc -Iocean/mario_sim -I$RAYLIB/include \
     -I"$CUDA_HOME/include" -I"$CUDA_HOME/include/cccl" $NCCL_IFLAG \
     -DENV_HEADER=\"$ENV_HEADER\" -DENV_NAME=mario_sim -DPUFFER_ENV_NAME=\"mario_sim\" \
-    "${MAIN[@]}" -Xcompiler=-DPLATFORM_DESKTOP -Xcompiler=-fopenmp \
+    "${PRECISION[@]}" "${MAIN[@]}" -Xcompiler=-DPLATFORM_DESKTOP -Xcompiler=-fopenmp \
     -Xcompiler=-Wno-narrowing -Xcompiler=-Wno-unreachable-code \
     --diag-suppress=2361 --diag-suppress=111 --diag-suppress=128 \
     "$SOURCE" \

@@ -49,6 +49,8 @@ struct Env {
     SmbEpisode episode;SmbLogic* state;float target;int table_hit;
     FptCurriculumProgress curriculum;
     int is_fpg;SmbGameProgress game;
+    int pool_buffer,pool_charge,pool_high,pool_deadline;
+    uint32_t practice_calls;
     int is_practice;SmbPracticeProgress practice;
     FptObservationHistory observation_history;
     // Curriculum teacher attempt record of a practice actor (POD; kept outside SmbPracticeProgress,
@@ -96,9 +98,34 @@ struct Env {
     // Per-env counters flushed in fpt_cpu_post_step to avoid per-step shared atomic cache-line bouncing.
     uint32_t step_calls,obs_calls,obs_motion;
 };
-// Host side of the practice curriculum teacher. All EMA/decay/ranking runs here at a refresh; the
-// environment code only samples from `cdf` and adds to the integer counters.
+// Live practice occupancy, charged to the restore stage until reset.
+struct SmbSlots {
+    int active=0,by_stage[32]={};
+};
+
+// Conditional draws keep Mario's start/cell and PLR probabilities within a stage.
+struct SmbStageDraw {
+    std::vector<int> groups;
+    std::vector<double> cdf;
+    void clear(){groups.clear();cdf.clear();}
+    void add(int g,double weight) {
+        if(weight<=0)return;
+        groups.push_back(g);
+        cdf.push_back(weight+(cdf.empty()?0:cdf.back()));
+    }
+    int sample(float u) const {
+        auto it=std::upper_bound(cdf.begin(),cdf.end(),u*cdf.back());
+        return groups[it-cdf.begin()];
+    }
+};
+
 struct SmbTeacherHost {
+    std::mutex slot_lock;
+    std::vector<SmbSlots> slots;
+    SmbStageDraw draws[32],explore[32];
+    double share=1,target=1,line_w[32]={},mass[32]={};
+    int max_steps=0;
+    uint64_t normal_games=0,practice_steps=0;
     int enabled=0,refresh_steps=256,group_width=256,success_distance=512,attempt_frames=2400;
     TeacherParams params;
     std::vector<TeacherGroup> groups;std::vector<float> cdf;
@@ -149,11 +176,11 @@ struct SmbTeacherHost {
     double pool_mix=0;std::vector<double> mix_score,mix_prob;std::vector<uint8_t> mix_seen;
     // pool_count_share (2026-11-29, 0 = off; needs pool_explore = 2): Go-Explore's selection as a separate budget
     // (Ecoffet et al. 2021, Methods: weight 1 / sqrt(C_seen + 1)). With this probability a reset draws a saved cell from
-    // count_cdf, weights 1 / sqrt(seen + 1) over the eligible cells, seen = states committed to the cell (policy play and
+    // its stage, weights 1 / sqrt(seen + 1) over the eligible cells, seen = states committed to the cell (policy play and
     // bursts; 0 for a new or reused slot), and that start explores (the pool_explore = 2 burst); otherwise it draws from
     // the PLR distribution and does not burst. Before, a new cell started at zero staleness and the median score, below an
     // average cell, so the states a burst found were rarely returned to.
-    double pool_count_share=0;std::vector<float> count_cdf;std::vector<uint32_t> cell_seen,moved_from,moved_prev;uint64_t explore_draws=0;
+    double pool_count_share=0;std::vector<uint32_t> cell_seen,moved_from,moved_prev;uint64_t explore_draws=0;
     // pool_continue (v4): pool episodes play on past a clear into the next level (big / fire Mario arrivals, the real
     // game's state at every castle); they end at the first death, the final 8-4 victory or game.max_frames. A level
     // start's outcome is its first clear (win) or a death before it. At 9B the policy cleared 94% of fresh level
@@ -296,13 +323,13 @@ struct FpgTimeHost {
 };
 static std::unique_ptr<FpgTimeHost> fpt_host;
 static int fpt_references;
-static bool fpt_evaluating, fpt_spatial;
+static bool fpt_evaluating, fpt_spatial, fpt_mixer;
 static int fpt_eval_level=-1;
 static uint64_t fpt_eval_bank_hash;
 static Dict smb_fpg_options={},smb_game_options={};
 static bool smb_configured;
 static float smb_fpg_fraction=1;
-static int smb_actor_count=1;
+static int smb_actor_count=1,smb_buffers=1;
 static double smb_pool_gamma=.99,smb_pool_lambda=.95;   // train.gamma / train.gae_lambda for pool scoring
 static Dict* smb_section(Ini* ini,const char* name) {
     for(int i=0;i<ini->num_sections;i++)if(!strcmp(ini->sections[i].name,name))return &ini->sections[i];
@@ -335,8 +362,9 @@ static const char* fpt_path(Dict* d,const char* key,const char* fallback) {
 static void fpt_configure(Ini* ini,const char* mode,const char* checkpoint) {
     fpt_evaluating=!strcmp(mode,"eval");fpt_eval_level=-1;fpt_eval_bank_hash=0;
     const char* encoder=fpt_path(puf_ini_section(ini,"policy",0),"mario_encoder","cnn");
-    fpt_spatial=!strcmp(encoder,"spatial_mlp");
-    if(!fpt_spatial&&strcmp(encoder,"cnn"))throw std::runtime_error("policy.mario_encoder must be cnn or spatial_mlp");
+    fpt_mixer=!strcmp(encoder,"spatial_mixer");
+    fpt_spatial=fpt_mixer||!strcmp(encoder,"spatial_mlp");
+    if(!fpt_spatial&&strcmp(encoder,"cnn"))throw std::runtime_error("policy.mario_encoder must be cnn, spatial_mlp or spatial_mixer");
     Dict* env_options=puf_ini_section(ini,"env",0);
     const char* kind=fpt_path(env_options,"mode","game");
     if(strcmp(kind,"game")&&strcmp(kind,"fpg")&&strcmp(kind,"mixed"))throw std::runtime_error("env.mode must be game, fpg or mixed");
@@ -349,6 +377,7 @@ static void fpt_configure(Ini* ini,const char* mode,const char* checkpoint) {
     Dict* game=smb_section(ini,"game");if(game)dict_copy(&smb_game_options,game);else smb_game_options={};
     smb_fpg_fraction=!strcmp(kind,"fpg")?1:!strcmp(kind,"game")?0:fpt_number(&smb_fpg_options,"fraction",.25f,0,1);
     Dict* vec=smb_section(ini,"vec");smb_actor_count=vec?fpt_integer(vec,"total_agents",1,1,10000000):1;
+    smb_buffers=vec?fpt_integer(vec,"num_buffers",1,1,10000000):1;
     Dict* base=smb_section(ini,"base");
     if(fpt_evaluating&&base&&dict_find(base,"eval_agents")&&dict_get(base,"eval_agents")>0)
         smb_actor_count=fpt_integer(base,"eval_agents",1,1,10000000);
@@ -547,19 +576,17 @@ static double smb_pool_blocks(SmbTeacherHost& t) {
     for(size_t g=0;g<n;g++){if(!t.groups[g].eligible)continue;bool fr=g>=f0&&g<f1;t.groups[g].prob*=fr?pf/mf:(1-pf)/mc;}
     t.pool_fresh_share=pf;return pf;
 }
-// Lines (pool_blocks = 4, 2026-11-30). A line = one level: its level start + the saved cells of that stage. Three picks:
-// the line in proportion to its failure rate from the level start (recent outcomes, fewer than 16 = unknown = 1) over a
-// uniform floor; start vs cells inside the line by the v6 rule on the line's own outcomes, the start never below
-// pool_line_start_min; the cell by the rank / staleness mix among the line's own cells. Returns the level starts' share.
+// Within each stage split between starts and cells by recent learnability,
+// then apply the existing PLR/staleness mix over that stage's cells.
 static double smb_pool_lines(SmbTeacherHost& t,uint64_t now) {
     size_t n=t.groups.size(),f0=t.pool_start_first,f1=f0+32;if(n<f1)return t.pool_fresh_share;
     std::vector<int32_t> keep(n);for(size_t g=0;g<n;g++)keep[g]=t.groups[g].eligible;
-    std::vector<double> out(n,0.0);double fail[32],weight[32],wsum=0,fresh=0;int lines=0;size_t faded_cells=0,covered_cells=0,live_cells=0,unpassed_cells=0;double unpassed_mass=0;
-    for(int L=0;L<32;L++){double m=t.learn_n[f0+L],w=t.learn_w[f0+L];fail[L]=!keep[f0+L]?0:m>=16?1.0-w/m:1.0;if(fail[L]<0)fail[L]=0;wsum+=fail[L];lines+=keep[f0+L]!=0;weight[L]=0;}
-    if(!lines)return t.pool_fresh_share;
+    std::vector<double> out(n,0.0);
+    size_t faded_cells=0,covered_cells=0,live_cells=0,unpassed_cells=0;
+    double fresh=0,unpassed_mass=0;
     for(int L=0;L<32;L++) {
         if(!keep[f0+L])continue;
-        double W=t.pool_line_floor/lines+(1-t.pool_line_floor)*(wsum>0?fail[L]/wsum:1.0/lines);weight[L]=W;
+        double W=t.line_w[L];
         size_t cells=0;double cn=0,cw=0;
         for(size_t g=0;g<n;g++){bool in=keep[g]&&!(g>=f0&&g<f1)&&t.groups[g].level==L;
             if(in&&t.pool_cover==1&&g<t.covered.size()&&t.covered[g]){in=false;covered_cells++;}
@@ -590,9 +617,9 @@ static double smb_pool_lines(SmbTeacherHost& t,uint64_t now) {
     t.pool_fresh_share=fresh;
     if(t.refreshes%64==0) {   // the five heaviest lines, for the log
         int order[32];for(int L=0;L<32;L++)order[L]=L;
-        std::sort(order,order+32,[&](int a,int b){return weight[a]>weight[b];});
+        std::sort(order,order+32,[&](int a,int b){return t.line_w[a]>t.line_w[b];});
         fprintf(stderr,"[mario_sim/pool] lines at refresh %llu:",(unsigned long long)t.refreshes);
-        for(int k=0;k<5;k++)fprintf(stderr," %d-%d %.3f (fail %.2f)",order[k]/4+1,order[k]%4+1,weight[order[k]],fail[order[k]]);
+        for(int k=0;k<5;k++)fprintf(stderr," %d-%d %.3f",order[k]/4+1,order[k]%4+1,t.line_w[order[k]]);
         if(t.pool_cover==1)fprintf(stderr," | cells sampled %zu, covered %zu",live_cells,covered_cells);
         if(t.pool_cover==2)fprintf(stderr," | cells %zu, never passed %zu with %.3f of all practice",live_cells,unpassed_cells,unpassed_mass);
         if(t.pool_fade>0)fprintf(stderr," | cells %zu, faded below 0.1: %zu",live_cells,faded_cells);
@@ -608,8 +635,88 @@ static double smb_pool_lines(SmbTeacherHost& t,uint64_t now) {
     }
     return fresh;
 }
+// Refresh holds cpu_cdf exclusively. Only normal games contribute failure mass.
+static void smb_stage_weights(SmbTeacherHost& t) {
+    bool useful[32]={};
+    if(fpt_host->backward.enabled) {
+        for(const auto& demo:fpt_host->backward.demos)useful[demo.stage]=true;
+    } else {
+        for(const auto& x:t.groups)if(x.eligible&&(unsigned)x.level<32)useful[x.level]=true;
+    }
+    std::lock_guard<std::mutex> lock(t.slot_lock);
+    int eligible=0;
+    double mass=0;
+    for(int st=0;st<32;st++)if(useful[st]){
+        eligible++;
+        mass+=t.mass[st];
+    }
+    t.target=t.share<0?std::min(1.0,mass)/3.0:t.share;
+    for(int st=0;st<32;st++) {
+        t.line_w[st]=0;
+        if(!useful[st])continue;
+        double w=mass>0?t.mass[st]/mass:1.0/eligible;
+        t.line_w[st]=t.pool_line_floor/eligible+(1-t.pool_line_floor)*w;
+    }
+}
+
+static void smb_stage_draws(SmbTeacherHost& t) {
+    for(auto& draw:t.draws)draw.clear();
+    if(fpt_host->backward.enabled) {
+        auto& demos=fpt_host->backward.demos;
+        for(int i=0;i<(int)demos.size();i++)t.draws[demos[i].stage].add(i,1);
+        return;
+    }
+    for(int g=0;g<(int)t.groups.size();g++) {
+        const auto& x=t.groups[g];
+        if(x.eligible&&(unsigned)x.level<32)t.draws[x.level].add(g,x.prob);
+    }
+    // A block with zero PLR weight may still be the only restore for its stage.
+    for(int g=0;g<(int)t.groups.size();g++) {
+        const auto& x=t.groups[g];
+        if(x.eligible&&(unsigned)x.level<32&&t.draws[x.level].groups.empty())
+            t.draws[x.level].add(g,1);
+    }
+}
+
+// Divide the global integer budget across buffers, including its remainder.
+static int smb_capacity(const SmbTeacherHost& t,int buffer) {
+    int k=(int)floor(smb_actor_count*t.target);
+    return k/smb_buffers+(buffer<k%smb_buffers);
+}
+
+// Hold slot_lock across release and replacement, including forced resets.
+static void smb_pool_release(SmbTeacherHost& t,Env* env) {
+    if(!env->is_practice)return;
+    auto& slots=t.slots[env->pool_buffer];
+    assert(slots.active>0&&slots.by_stage[env->pool_charge]>0);
+    slots.active--;
+    slots.by_stage[env->pool_charge]--;
+    env->is_practice=0;
+}
+
+static void smb_reserve(SmbTeacherHost& t,Env* env) {
+    std::lock_guard<std::mutex> lock(t.slot_lock);
+    smb_pool_release(t,env);
+    int k=smb_capacity(t,env->pool_buffer);
+    auto& slots=t.slots[env->pool_buffer];
+    if(slots.active>=k)return; // falling auto targets drain at episode boundaries
+    int stage=-1;
+    double best=0;
+    for(int st=0;st<32;st++) {
+        double shortage=k*t.line_w[st]-slots.by_stage[st];
+        if(shortage>best){stage=st;best=shortage;}
+    }
+    if(stage<0)return;
+    slots.active++;
+    slots.by_stage[stage]++;
+    env->pool_charge=stage;
+    env->is_practice=1;
+}
+
 static void smb_teacher_distribution(SmbTeacherHost& t,uint64_t now) {
-    if(t.pool){teacher_plr_priorities(t.groups,t.pool_score,t.pool_seen,now,t.pool_rank_power,t.pool_staleness,t.archive_adaptive!=0);
+    if(t.pool){
+        smb_stage_weights(t);
+        teacher_plr_priorities(t.groups,t.pool_score,t.pool_seen,now,t.pool_rank_power,t.pool_staleness,t.archive_adaptive!=0);
         if(t.pool_mix>0) {   // pool_mix: blend in the p(1 - p) rank distribution
             size_t n=t.groups.size();t.mix_prob.resize(n);for(size_t g=0;g<n;g++)t.mix_prob[g]=t.groups[g].prob;
             teacher_plr_priorities(t.groups,t.mix_score,t.mix_seen,now,t.pool_rank_power,t.pool_staleness,t.archive_adaptive!=0);
@@ -619,6 +726,7 @@ static void smb_teacher_distribution(SmbTeacherHost& t,uint64_t now) {
             if(t.pool_blocks_from>0&&!t.pool_blocks_started){t.pool_blocks_started=true;
                 fprintf(stderr,"[mario_sim/pool] two-step pick on at refresh %llu steps %llu fresh_share %.4f\n",(unsigned long long)t.refreshes,(unsigned long long)t.agent_steps,t.pool_fresh_share);}
             if(t.refreshes%64==0)fprintf(stderr,"[mario_sim/pool] refresh %llu steps %llu fresh_share %.4f\n",(unsigned long long)t.refreshes,(unsigned long long)t.agent_steps,t.pool_fresh_share);}}
+    if(t.pool)smb_stage_draws(t);
     else{smb_teacher_gates(t);smb_teacher_probabilities(t,now);}
 }
 // Fold the counter deltas since the previous refresh into the groups and rebuild the sampling CDF.
@@ -697,6 +805,9 @@ static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank* practice) {
     // the 32 level-start groups follow the section groups.
     if(t.pool) {
         t.pool_rank_power=fpt_real(d,"pool_rank_power",1,0.05,16);t.pool_staleness=fpt_real(d,"pool_staleness",.3,0,1);
+        t.share=fpt_real(d,"pool_share",1,-1e30,1);
+        t.max_steps=fpt_integer(d,"pool_max_steps",0,0,1000000);
+        t.slots.resize(smb_buffers);
         t.pool_relative=fpt_integer(d,"pool_relative",1,0,1);t.pool_regret=fpt_integer(d,"pool_regret",0,0,2);t.pool_learn=fpt_integer(d,"pool_learnability",0,0,1);t.pool_flag_clear=fpt_integer(d,"pool_flag_clear",1,0,1);t.pool_continue=fpt_integer(d,"pool_continue",0,0,1);t.pool_continue_share=fpt_real(d,"pool_continue_share",1,0,1);t.pool_blocks=fpt_integer(d,"pool_blocks",0,0,4);t.pool_line_floor=fpt_real(d,"pool_line_floor",.1,0,1);t.pool_fade=fpt_real(d,"pool_fade",0,0,1e6);t.pool_line_start_min=fpt_real(d,"pool_line_start_min",.05,0,1);t.pool_cover=fpt_integer(d,"pool_cover",0,0,2);t.pool_cover_min=fpt_integer(d,"pool_cover_min",30,1,1000000);t.pool_cover_rate=fpt_real(d,"pool_cover_rate",.98,0,1);t.pool_blocks_from=fpt_real(d,"pool_blocks_from",0,0,1e15);t.pool_mix=fpt_real(d,"pool_mix",0,0,1);
         t.pool_eps=std::max((double)h.game.checkpoint_reward,1e-3);
         t.pool_gamma=smb_pool_gamma;t.pool_lambda=smb_pool_lambda;t.dense_share=0;
@@ -850,7 +961,7 @@ static void smb_setup_teacher(FpgTimeHost& h,Dict* d,const SmbBank* practice) {
     if(t.pool_mix>0&&(!t.pool||t.pool_learn))throw std::runtime_error("mario_sim: pool_mix needs pool = 1 and pool_learnability = 0");
     if(t.pool&&t.pool_count_share>0)fprintf(stderr,"[mario_sim/pool] Go-Explore draws: %.2f of resets pick a saved cell ~ 1/sqrt(seen + 1) and explore from it; the rest use the PLR distribution\n",t.pool_count_share);
     if(t.pool&&t.pool_mix>0)fprintf(stderr,"[mario_sim/pool] mix: sampling = %.2f x value-error ranks + %.2f x p(1-p) ranks\n",1-t.pool_mix,t.pool_mix);
-    if(t.pool&&t.pool_blocks)fprintf(stderr,"[mario_sim/pool] v4 two-step pick: level starts vs saved states by their %s, ranks inside each block\n",t.pool_blocks==4?"p(1-p) inside each line; the line itself picked by its failure rate from the level start (lines)":t.pool_blocks==3?"p(1-p) of the combined win rate (v6)":t.pool_blocks==2?"pooled outcome p(1-p) (v5)":"mean scores");
+    if(t.pool&&t.pool_blocks)fprintf(stderr,"[mario_sim/pool] v4 two-step pick: level starts vs saved states by their %s, ranks inside each block\n",t.pool_blocks==4?"p(1-p) within each stage, slots by normal-game failure mass":t.pool_blocks==3?"p(1-p) of the combined win rate (v6)":t.pool_blocks==2?"pooled outcome p(1-p) (v5)":"mean scores");
     if(t.pool&&t.pool_learn)fprintf(stderr,"[mario_sim/pool] v4 learnability scoring: score = p(1 - p) of each group's recent outcomes (halved at 1024, scored after 30 outcomes); the value-error score is unused\n");
     if(t.archive)fprintf(stderr,"[mario_sim/pool] archive v2: no practice-bank starts; period=%d ring=%d max_cells=%zu; no survival filter "
         "(pool_archive_survive / pool_archive_progress unused); fresh cells stamped as just picked; adaptive cells split / merge on "
@@ -1008,34 +1119,31 @@ static void fpt_setup(Dict* options) {
         fpt_host->module=fpt_path(options,"engine_module","build/mario_sim/runtime/cuda_replay.cubin");
     }
     auto& h=*fpt_host;h.game.fpg_fraction=smb_fpg_fraction;
-    // Evaluation disables the archive (and hence its observation options).
-    if(fpt_spatial){
+    h.teacher.pool=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool",0,0,1);
+    // Keep strict observations available with the school switched off.
+    if(fpt_spatial||(!fpt_evaluating&&!h.teacher.pool&&fpt_integer(&smb_game_options,"obs_strict",0,0,1))){
         if(!fpt_integer(&smb_game_options,"obs_strict",0,0,1)||fpt_integer(&smb_game_options,"obs_more",0,0,1))
-            throw std::runtime_error("spatial_mlp requires game.obs_strict = 1 and obs_more = 0");
+            throw std::runtime_error("spatial encoders require game.obs_strict = 1 and obs_more = 0");
         h.teacher.obs_strict=1;
         h.teacher.obs_velocity=fpt_integer(&smb_game_options,"obs_velocity",0,0,1);
         h.teacher.obs_hide=fpt_integer(&smb_game_options,"obs_hide",0,0,1);
     }
     h.game.frame_skip=fpt_integer(&smb_game_options,"frame_skip",1,1,8);
-    // Pool mode (training only): every actor is a practice actor and every start is in the teacher's pool.
-    h.teacher.pool=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool",0,0,1);
-    h.pool_jitter=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_jitter",0,0,600);
-    h.pool_explore=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_explore",0,0,2);
+    h.pool_jitter=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_jitter",0,0,600);
+    h.pool_explore=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_explore",0,0,2);
     h.pool_jitter_align=fpt_integer(&smb_game_options,"pool_jitter_align",0,0,1);h.pool_explore_hold=fpt_integer(&smb_game_options,"pool_explore_hold",20,1,1000);
     if(h.teacher.pool&&(smb_fpg_fraction>0||!fpt_integer(&smb_game_options,"practice_teacher",0,0,1)))
         throw std::runtime_error("game.pool = 1 needs env.mode = game and practice_teacher = 1");
     // Pool archive (training only): start states from the policy's own play instead of the practice bank's.
-    h.teacher.archive=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive",0,0,1);
-    if(h.teacher.archive&&!h.teacher.pool)throw std::runtime_error("game.pool_archive = 1 needs game.pool = 1");
-    if(!fpt_spatial&&!h.teacher.archive&&!fpt_evaluating&&fpt_integer(&smb_game_options,"obs_strict",0,0,1))throw std::runtime_error("game.obs_strict = 1 is read with the archive settings and needs game.pool_archive = 1");
-    h.teacher.archive_adaptive=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive_adaptive",0,0,1);
+    h.teacher.archive=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_archive",0,0,1);
+    h.teacher.archive_adaptive=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_archive_adaptive",0,0,1);
     if(h.teacher.archive_adaptive&&!h.teacher.archive)throw std::runtime_error("game.pool_archive_adaptive = 1 needs game.pool_archive = 1");
-    h.teacher.archive_split_rule=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive_split_rule",0,0,1);
+    h.teacher.archive_split_rule=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_archive_split_rule",0,0,1);
     if(h.teacher.archive_split_rule&&!h.teacher.archive_adaptive)throw std::runtime_error("game.pool_archive_split_rule = 1 needs game.pool_archive_adaptive = 1");
-    h.teacher.archive_reuse=fpt_evaluating?0:fpt_integer(&smb_game_options,"pool_archive_reuse",0,0,1);
+    h.teacher.archive_reuse=!h.teacher.pool?0:fpt_integer(&smb_game_options,"pool_archive_reuse",0,0,1);
     if(h.teacher.archive_reuse&&!h.teacher.archive_adaptive)throw std::runtime_error("game.pool_archive_reuse = 1 needs game.pool_archive_adaptive = 1");
     {const char* pp=fpt_path(&smb_game_options,"pool_pinned","none");
-    if(strcmp(pp,"none")&&!fpt_evaluating) {
+    if(strcmp(pp,"none")&&h.teacher.pool) {
         if(!h.teacher.archive_adaptive)throw std::runtime_error("game.pool_pinned needs game.pool_archive_adaptive = 1");
         std::ifstream in(pp,std::ios::binary);uint32_t hd[3]={};
         if(!in.read((char*)hd,12)||hd[0]!=0x314e4950u||hd[2]!=sizeof(SmbLogic)||hd[1]<1||hd[1]>64)throw std::runtime_error("game.pool_pinned: missing or bad file");
@@ -1048,7 +1156,7 @@ static void fpt_setup(Dict* options) {
     if(h.teacher.pool_arrive>0&&!h.teacher.pool)throw std::runtime_error("game.pool_arrive needs game.pool = 1");
     if(h.teacher.archive_young&&(h.pool_explore||!h.teacher.archive_adaptive))throw std::runtime_error("game.pool_archive_young = 1 needs game.pool_archive_adaptive = 1 and game.pool_explore = 0 (burst saves do not carry a frame count)");
     if(h.teacher.archive_keep_value&&(h.teacher.archive_young||!h.teacher.archive_adaptive))throw std::runtime_error("game.pool_archive_keep_value = 1 needs game.pool_archive_adaptive = 1 and game.pool_archive_young = 0");
-    h.teacher.pool_count_share=fpt_evaluating?0:fpt_real(&smb_game_options,"pool_count_share",0,0,1);
+    h.teacher.pool_count_share=!h.teacher.pool?0:fpt_real(&smb_game_options,"pool_count_share",0,0,1);
     if((h.pool_explore==2)!=(h.teacher.pool_count_share>0))throw std::runtime_error("game.pool_explore = 2 and game.pool_count_share > 0 go together (the count draws are the starts that explore)");
     if(h.pool_explore==2)fprintf(stderr,"[mario_sim/pool] explore 2: Go-Explore draws burst exactly %d frames (PLR draws and level starts never); a burst that leaves its cell credits the cell it ended in\n",h.pool_jitter);
     if(h.pool_jitter_align||h.pool_explore_hold!=20)fprintf(stderr,"[mario_sim/pool] bursts: lengths %s to whole decisions of %d frames; a strong burst redraws its buttons with probability 1/%d per decision\n",h.pool_jitter_align?"rounded":"not rounded",h.game.frame_skip,h.pool_explore_hold);
@@ -1066,7 +1174,7 @@ static void fpt_setup(Dict* options) {
         }
         for(int stage=0;stage<32;stage++)if(!found[stage])throw std::runtime_error("game bank must cover all 32 natural stage starts");
         h.game.max_frames=fpt_integer(d,"max_frames",108000,1,1000000);
-        h.game.fixed_stage=fpt_integer(d,"fixed_stage",-1,-1,31);
+        h.game.fixed_stage=fpt_integer(d,"fixed_stage",h.teacher.pool?0:-1,-1,31);
         h.game.terminate_on_clear=fpt_integer(d,"terminate_on_clear",0,0,1);
         h.game.reward_on_exit=fpt_integer(d,"reward_on_exit",1,0,1);
         h.game.clear_reward=fpt_number(d,"clear_reward",1,0,10);
@@ -1098,8 +1206,8 @@ static void fpt_setup(Dict* options) {
                 size_t first=h.runtime_bank.size();smb_setup_teacher(h,d,nullptr);
                 size_t copied=h.runtime_bank.size()-first;
                 if(copied!=32||h.practice.stage_count!=32)throw std::runtime_error("incomplete archive roots");
-                fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d roots=%zu max_frames=%d (archive, built-in route table)\n",
-                    h.practice.fraction,h.practice.stage_count,copied,h.practice.max_frames);
+                fprintf(stderr,"[mario_sim/practice] stages=%d roots=%zu (archive, built-in route table)\n",
+                    h.practice.stage_count,copied);
             } else {
                 SmbBank practice(ppath.c_str());
                 if(practice.header.worlds!=1||memcmp(practice.worlds.data(),h.bank->worlds.data(),SMB_PRG))
@@ -1139,7 +1247,7 @@ static void fpt_setup(Dict* options) {
                     h.practice.offsets[stage][SMB_PRACTICE_BANDS]=(uint32_t)h.runtime_bank.size();
                 }
                 if(copied!=expected||!h.practice.stage_count)throw std::runtime_error("empty or incomplete practice bank");
-                fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d states=%zu max_frames=%d\n",
+                if(!h.teacher.pool)fprintf(stderr,"[mario_sim/practice] frame_share=%.3f stages=%d states=%zu max_frames=%d\n",
                     h.practice.fraction,h.practice.stage_count,copied,h.practice.max_frames);
             }
         }
@@ -1192,6 +1300,12 @@ static void fpt_setup(Dict* options) {
         }
     }
     if(h.teacher.pool_generate>0)fpt_generate_setup(h);
+    if(h.teacher.pool) {
+        if(h.backward.enabled){smb_stage_weights(h.teacher);smb_stage_draws(h.teacher);}
+        fprintf(stderr,"[mario_sim] school: share=%g actors=%d buffers=%d max_steps=%d\n",
+            h.teacher.share,smb_actor_count,smb_buffers,h.teacher.max_steps);
+        return;
+    }
     fprintf(stderr,"[mario_sim] game=%.1f%% practice=%.1f%% FPG=%.1f%%; original stages=%s; game limit=%d\n",
         100*(1-smb_fpg_fraction-h.practice.fraction),100*h.practice.fraction,100*smb_fpg_fraction,
         h.game.fixed_stage<0?"all 32":"fixed",h.game.max_frames);
@@ -1218,6 +1332,15 @@ SMB_HD int smb_teacher_practice_start(Env* env,SmbLogic* state,const SmbTeacherD
     return fault;
 }
 SMB_HD int smb_teacher_practice_reset(Env* env,SmbLogic* state,const SmbTeacherDevice* t,const SmbGameConfig* game,const SmbBankEntry* bank) {
+#ifndef __CUDA_ARCH__
+    if(t->pool) {
+        auto& e=env->episode;
+        int g=fpt_host->teacher.draws[env->pool_charge].sample((smb_random(&e.rng)>>8)*(1.f/16777216));
+        e.scene=t->offsets[g]+smb_random(&e.rng)%(t->offsets[g+1]-t->offsets[g]);
+        smb_teacher_add(&t->selected[g],1);
+        return smb_teacher_practice_start(env,state,t,game,bank,g);
+    }
+#endif
     return smb_teacher_practice_start(env,state,t,game,bank,smb_teacher_choose(&env->episode,t));
 }
 SMB_HD int fpt_reset_state(Env* env,SmbLogic* state,const SmbTaskConfig* task,const FpgTimeConfig* time,
@@ -1268,7 +1391,10 @@ SMB_HD float smb_after_frame(Env* env,SmbLogic* state,const SmbTaskConfig* task,
     SmbGameConfig encounter;
     if(env->is_practice) {
         encounter=*game;encounter.max_frames=practice->max_frames;encounter.terminate_on_clear=1;
-        if(teacher&&teacher->pool&&env->pool_cont){encounter.terminate_on_clear=0;encounter.max_frames=game->max_frames;}
+        if(teacher&&teacher->pool) {
+            encounter.terminate_on_clear=!env->pool_cont;
+            encounter.max_frames=env->pool_deadline?min(game->max_frames,env->pool_deadline):game->max_frames;
+        }
         // Pool mode (pool_flag): clear at the flagpole touch or castle victory. The stage change comes an unobservable
         // score countdown later, which no value prediction can time.
         encounter.reward_on_exit=!(teacher&&teacher->pool&&teacher->pool_flag);game=&encounter;
@@ -1353,7 +1479,7 @@ __atomic_fetch_add(&fpt_host->teacher.warp_to[env->game.stage],(uint64_t)1,__ATO
             int g=env->teacher_group;
             smb_teacher_add(&teacher->attempts[g],1);smb_teacher_add(&teacher->wins[g],(uint32_t)win);env->teacher_pending=0;
         }
-    } else if(teach&&!env->is_practice&&!env->is_fpg&&((env->game.deaths>deaths_before&&k0)||loop||backward)) {
+    } else if(teach&&!teacher->pool&&!env->is_practice&&!env->is_fpg&&((env->game.deaths>deaths_before&&k0)||loop||backward)) {
         // Natural-play failure (life loss, loop-back or wrong exit; credited once per frame): the groups at and
         // upstream of the last tracked position (credit_x) get integer kernel weights U+1-d.
         int section=(credit_x>0?credit_x:0)/teacher->group_width;
@@ -1458,6 +1584,21 @@ static void fpt_teacher_log(Dict* out) {
     // Pool mode: value-error scores, and per stage the level-start group's slow bias-corrected clear rate (single-life
     // clears from each level start, the simulator's version of the real-game score), which is also the sweep score.
     if(t.pool) {
+        std::lock_guard<std::mutex> lock(t.slot_lock);
+        int active=0,by_stage[32]={};
+        for(const auto& slots:t.slots) {
+            active+=slots.active;
+            for(int st=0;st<32;st++)by_stage[st]+=slots.by_stage[st];
+        }
+        dict_set(out,"school_active",active);
+        dict_set(out,"school_capacity",floor(smb_actor_count*t.target));
+        dict_set(out,"school_target_share",t.target);
+        dict_set(out,"school_step_share",t.agent_steps?(double)t.practice_steps/t.agent_steps:0);
+        for(int st=0;st<32;st++) {
+            char key[64];
+            snprintf(key,sizeof(key),"school_%d_%d_active",st/4+1,st%4+1);
+            dict_set(out,key,by_stage[st]);
+        }
         size_t seen=0;double score=0,clear=0;
         for(size_t g=0;g<t.groups.size();g++)if(t.pool_seen[g]){seen++;score+=t.pool_score[g];}
         dict_set(out,"pool_groups",(double)t.groups.size());dict_set(out,"pool_seen",(double)seen/(double)t.groups.size());
@@ -1737,10 +1878,10 @@ static int fpt_archive_reset(Env* env) {
     env->observation_history={};env->target=0;env->table_hit=0;env->teacher_track_deaths=0;
     env->teacher_route_loops=0;env->teacher_loop_land=0;env->archive_ref_wait=0;env->loc_on=0;env->thr_cell=-1;env->thr_own=-1;
     float u=(float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f);int g;env->explore_start=0;env->born0=0;
-    if(h.teacher.pool_count_share>0&&!h.teacher.count_cdf.empty()&&(float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f)<h.teacher.pool_count_share) {
-        g=teacher_sample(h.teacher.count_cdf.data(),(int)h.teacher.count_cdf.size(),u);env->explore_start=1;
+    if(h.teacher.pool_count_share>0&&!h.teacher.explore[env->pool_charge].groups.empty()&&(float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f)<h.teacher.pool_count_share) {
+        g=h.teacher.explore[env->pool_charge].sample(u);env->explore_start=1;
         __atomic_fetch_add(&h.teacher.explore_draws,1,__ATOMIC_RELAXED);
-    } else g=teacher_sample(d->cdf,d->groups,u);
+    } else g=h.teacher.draws[env->pool_charge].sample(u);
     smb_teacher_add(&d->selected[g],1);
     if(g<d->pool_start+32) {
         if(h.teacher.pool_arrive>0&&g>d->pool_start) {   // Craftax-style real arrivals first, synthetic fallback while ring warms up
@@ -1799,7 +1940,7 @@ static int fpt_backward_reset(Env* env) {
     auto& h=*fpt_host;auto& B=h.backward;const SmbTeacherDevice* d=&h.teacher.device;SmbEpisode* e=&env->episode;
     env->observation_history={};env->target=0;env->table_hit=0;env->teacher_track_deaths=0;
     env->teacher_route_loops=0;env->teacher_loop_land=0;env->archive_ref_wait=0;env->loc_on=0;env->thr_cell=-1;env->thr_own=-1;env->explore_start=0;
-    int k=(int)(smb_random(&e->rng)%(uint32_t)B.demos.size());auto& D=B.demos[k];
+    int k=h.teacher.draws[env->pool_charge].sample((smb_random(&e->rng)>>8)*(1.f/16777216));auto& D=B.demos[k];
     int top=__atomic_load_n(&D.max_start,__ATOMIC_RELAXED),start;
     if((float)(smb_random(&e->rng)>>8)*(1.0f/16777216.0f)<B.sample_later)start=top+(int)(smb_random(&e->rng)%(uint32_t)(D.len-top));
     else{int lo=std::max(0,top-B.window+1);start=lo+(int)(smb_random(&e->rng)%(uint32_t)(top-lo+1));}
@@ -1812,18 +1953,30 @@ static int fpt_backward_reset(Env* env) {
 void puf_init(Env* env,Dict* options) {
     fpt_setup(options);fpt_references++;env->num_agents=1;
     env->is_fpg=smb_fpg_actor(env->rng%(unsigned)smb_actor_count,smb_actor_count,&fpt_host->game);
-    env->is_practice=smb_practice_actor(env->rng%(unsigned)smb_actor_count,smb_actor_count,&fpt_host->game,&fpt_host->practice);
+    env->is_practice=!fpt_host->teacher.pool&&smb_practice_actor(
+        env->rng%(unsigned)smb_actor_count,smb_actor_count,&fpt_host->game,&fpt_host->practice);
     env->episode.rng=smb_seed(fpt_host->task.seed,env->rng);env->state=new SmbLogic{};
-    if(fpt_host->teacher.archive&&env->is_practice)env->archive_state=new SmbLogic{};
+    auto& t=fpt_host->teacher;
+    if(t.pool) {
+        env->pool_buffer=(int)(fpt_cpu_envs.size()*smb_buffers/smb_actor_count);
+        env->pool_deadline=t.max_steps*fpt_host->game.frame_skip;
+        if(t.archive)env->archive_state=new SmbLogic{};
+    }
     env->step_calls=0;env->obs_calls=0;env->obs_motion=0;
     fpt_cpu_envs.push_back(env);
 }
 void puf_reset(Env* env) {
     auto& t=fpt_host->teacher;std::shared_lock<std::shared_mutex> guard;
     env->gen_half=0;env->score_run=0;
-    if(t.enabled&&env->is_practice)guard=std::shared_lock<std::shared_mutex>(t.cpu_cdf);
+    if(t.enabled&&(t.pool||env->is_practice))guard=std::shared_lock<std::shared_mutex>(t.cpu_cdf);
+    if(t.pool) {
+        smb_reserve(t,env);
+        env->pool_cont=env->pool_have_prev=env->pool_n=env->mc_on=0;
+        env->archive_pending=env->archive_value_wait=env->archive_ref_wait=0;
+    }
     if((fpt_host->backward.enabled&&env->is_practice)?fpt_backward_reset(env):(t.archive&&env->is_practice)?fpt_archive_reset(env):fpt_reset_state(env,env->state,&fpt_host->task,&fpt_host->time,fpt_host->runtime_bank.data(),
         fpt_host->eligible.data(),(int)fpt_host->eligible.size(),fpt_host->table.data(),&fpt_host->curriculum,&fpt_host->game,&fpt_host->practice,&t.device))throw std::runtime_error("FPG timing reset fault");
+    if(t.pool)env->pool_high=env->game.stage;
     env->arrive_stage=(int)env->state->ram[0x75f]*4+(int)env->state->ram[0x75c];
     // Pool mode, game.pool_jitter = N > 0: half of the practice starts first play up to N frames of random buttons
     // (each held 4 frames), so starts exist off the reference route's exact line. Undone if Mario leaves normal play.
@@ -1993,6 +2146,19 @@ void puf_step(Env* env) {
         }
     }
     if(fpt_host->teacher.enabled)env->step_calls++;
+    if(fpt_host->teacher.pool) {
+        if(env->is_practice)env->practice_calls++;
+        else {
+            if((unsigned)env->game.stage<32)env->pool_high=std::max(env->pool_high,env->game.stage);
+            if(done) {
+                auto& t=fpt_host->teacher;
+                std::lock_guard<std::mutex> lock(t.slot_lock);
+                double a=t.normal_games++ ? .002 : 1.;
+                bool won=env->episode.status==SMB_EPISODE_SUCCESS;
+                for(int st=0;st<32;st++)t.mass[st]+=a*((!won&&env->pool_high==st)-t.mass[st]);
+            }
+        }
+    }
     if(done&&env->game.stage>=32)__atomic_fetch_add(&fpt_host->teacher.glitch_events,(uint64_t)1,__ATOMIC_RELAXED);   // a wrong warp (logged only)
     if(done&&env->score_run) {   // score_patch.py: one more one-life outcome of this level from its start
         auto& tt=fpt_host->teacher;int st=env->practice.stage,won=env->episode.status==SMB_EPISODE_SUCCESS;
@@ -2019,6 +2185,11 @@ void puf_render(Env* env) {
 #endif
 }
 void puf_close(Env* env) {
+    if(env->state&&fpt_host->teacher.pool) {
+        auto& t=fpt_host->teacher;
+        std::lock_guard<std::mutex> lock(t.slot_lock);
+        smb_pool_release(t,env);
+    }
     delete env->archive_state;env->archive_state=nullptr;
     if(env->state){delete env->state;env->state=nullptr;fpt_cpu_envs.erase(std::remove(fpt_cpu_envs.begin(),fpt_cpu_envs.end(),env),fpt_cpu_envs.end());if(!--fpt_references)fpt_host.reset();}
 }
@@ -2282,13 +2453,11 @@ static void fpt_teacher_cpu_refresh(SmbTeacherHost& t) {
     // rounding; every entry from the last group with probability > 0 on is 1, so only that group can take the rest.
     if(t.archive_adaptive){size_t k=t.groups.size();while(k>0&&!(t.groups[k-1].prob>0))k--;if(k)std::fill(t.cdf.begin()+(k-1),t.cdf.end(),1.0f);}
     if(t.pool_count_share>0) {   // Go-Explore draws: 1 / sqrt(seen + 1) over the eligible cells; empty until one exists
-        size_t first=t.pool_start_first+32;std::vector<double> w(n,0.0);double total=0;
+        for(auto& draw:t.explore)draw.clear();
+        size_t first=t.pool_start_first+32;
         for(size_t g=first;g<n;g++)if(t.groups[g].eligible&&g-first<t.cell_seen.size())
-            total+=w[g]=1/std::sqrt((double)__atomic_load_n(&t.cell_seen[g-first],__ATOMIC_RELAXED)+1);
-        t.count_cdf.clear();
-        if(total>0){t.count_cdf.resize(n);double run=0;size_t last=0;
-            for(size_t g=0;g<n;g++){run+=w[g]/total;t.count_cdf[g]=(float)run;if(w[g]>0)last=g;}
-            std::fill(t.count_cdf.begin()+last,t.count_cdf.end(),1.0f);}
+            t.explore[t.groups[g].level].add(g,1/std::sqrt(
+                (double)__atomic_load_n(&t.cell_seen[g-first],__ATOMIC_RELAXED)+1));
     }
 }
 // Forced refresh (tests, resume).
@@ -2300,11 +2469,17 @@ static void fpt_teacher_refresh_now() {
 static void fpt_cpu_post_step(Env* envs,int count) {
     if(!fpt_host||!fpt_host->teacher.enabled)return;
     auto& t=fpt_host->teacher;uint64_t calls=__atomic_exchange_n(&t.cpu_calls,(uint64_t)0,__ATOMIC_RELAXED);
+    uint64_t practice=0;
     uint64_t oc=0,om=0;
-    for(int i=0;i<count;i++){calls+=envs[i].step_calls;envs[i].step_calls=0;oc+=envs[i].obs_calls;envs[i].obs_calls=0;om+=envs[i].obs_motion;envs[i].obs_motion=0;}
+    for(int i=0;i<count;i++) {
+        calls+=envs[i].step_calls;envs[i].step_calls=0;
+        practice+=envs[i].practice_calls;envs[i].practice_calls=0;
+        oc+=envs[i].obs_calls;envs[i].obs_calls=0;
+        om+=envs[i].obs_motion;envs[i].obs_motion=0;
+    }
     if(oc)__atomic_fetch_add(&t.obs_calls,oc,__ATOMIC_RELAXED);
     if(om)__atomic_fetch_add(&t.obs_motion,om,__ATOMIC_RELAXED);
-    std::lock_guard<std::mutex> guard(t.lock);t.agent_steps+=calls;t.since_refresh+=calls;
+    std::lock_guard<std::mutex> guard(t.lock);t.agent_steps+=calls;t.since_refresh+=calls;t.practice_steps+=practice;
     if(t.since_refresh>=(uint64_t)t.refresh_steps*std::max<size_t>(1,fpt_cpu_envs.size())){t.since_refresh=0;fpt_teacher_cpu_refresh(t);}
 }
 // Pool archive sidecar: the cells are copied under the archive lock and written without it.

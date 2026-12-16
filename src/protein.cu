@@ -47,6 +47,7 @@ typedef struct {
     int num;
     int cost_idx;
     int optimize_direction;
+    bool fixed_budget;
 } SweepSpace;
 
 // Map raw hyperparam <-> interpolation domain (identity / log10 / log2 / logit).
@@ -504,6 +505,8 @@ typedef struct {
     unsigned long long rng_seed;
     // Internal
     float *succ_params, *succ_scores, *succ_costs;
+    float *trial_params;
+    int trial_n;
     float *fail_params, *fail_scores, *fail_costs;
     int succ_n, fail_n, n_top, dim, cost_dim;
     int *top_idx;
@@ -527,7 +530,7 @@ typedef struct {
     float *gp_train_params, *gp_train_y, *gp_train_c;
     int *pareto_buf, *pruned_buf;
     float *centers_buf;
-    // suggest scratch (sized to caps; ext_buf/kept_buf also pinball + classifier)
+    // suggest scratch (sized to caps; ext_buf also used for pinball)
     float *log_c_buf, *ext_buf, *h_cands, *h_pred;
     int *kept_buf, *kd_idx, *kd_keep;
     KDNode *kd_nodes;
@@ -557,6 +560,8 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     memcpy(sw->ratio_pool, default_ratios, sizeof(default_ratios));
 
     sw->succ_params = (float *)calloc(sw->success_cap * (dim + 2), sizeof(float));
+    sw->trial_params = (float *)calloc(sw->success_cap * dim, sizeof(float));
+    sw->trial_n = 0;
     sw->succ_scores = sw->succ_params + sw->success_cap * dim;
     sw->succ_costs = sw->succ_scores + sw->success_cap;
     sw->fail_params = (float *)calloc(sw->failure_cap * (dim + 2), sizeof(float));
@@ -565,7 +570,7 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     sw->top_idx = (int *)malloc(sw->top_k * sizeof(int));
 
     int max_centers = sw->success_cap + 3 * sw->top_k;
-    int acq_cap = max_centers * sw->suggestions_per_pareto;
+    long acq_cap = (long)max_centers * sw->suggestions_per_pareto;
     if (acq_cap < sw->infer_batch_size) acq_cap = sw->infer_batch_size;
     if (acq_cap > PROTEIN_ACQ_MAX_CAP) acq_cap = PROTEIN_ACQ_MAX_CAP;
     sw->acq_cap = acq_cap;
@@ -614,12 +619,13 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
 }
 
 static float logit_transform(float value) {
-    value = fmaxf(1e-9f, fminf(1.0f - 1e-9f, value));
+    if (!isfinite(value)) return value;
+    value = fmaxf(1e-9f, fminf(1.0f - FLT_EPSILON, value));
     return fmaxf(-5.0f, logf(value / (1.0f - value)));
 }
 
 void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
-        float score, float cost, int is_failure) {
+        float score, float cost, int is_failure, bool terminal = true) {
     if (sw->use_logit) {
         score = logit_transform(score);
     }
@@ -635,25 +641,12 @@ void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
         sw->fail_costs[i] = cost;
         return;
     }
-    for (int i = 0; i < sw->succ_n; i++) {
-        float dist2 = 0.0f;
-        for (int d = 0; d < dim; d++) {
-            float diff = norm_params[d] - sw->succ_params[i * dim + d];
-            dist2 += diff * diff;
-        }
-        if (dist2 < PROTEIN_EPSILON * PROTEIN_EPSILON) {
-            memcpy(&sw->succ_params[i * dim], norm_params, dim * sizeof(float));
-            sw->succ_scores[i] = score;
-            sw->succ_costs[i] = cost;
-            return;
-        }
-    }
-    if (sw->cost_dim >= 0 && norm_params[sw->cost_dim] <= -1.0f) {
-        return;
-    }
     if (sw->succ_n >= sw->success_cap) {
-        return;
+        fprintf(stderr, "Protein observation capacity exhausted\n");
+        exit(1);
     }
+    if (terminal)
+        memcpy(sw->trial_params + sw->trial_n++ * dim, norm_params, dim * sizeof(float));
     int idx = sw->succ_n++;
     memcpy(&sw->succ_params[idx * dim], norm_params, dim * sizeof(float));
     sw->succ_scores[idx] = score;
@@ -678,13 +671,12 @@ void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
 }
 
 int protein_sweep_should_stop(const ProteinSweep *sw, float score, float cost) {
+    if (!(sw->early_stop_quantile > 0) || !sw->cm_fitted ||
+            !isfinite(score) || !isfinite(cost) || cost <= 0) return 0;
     if (sw->use_logit) {
         score = logit_transform(score);
     }
     score *= sw->space->optimize_direction;
-    if (!sw->cm_fitted) {
-        return 0;
-    }
     float min_allowed = sw->cm_upper * 0.3f + 10.0f;
     if (cost < min_allowed) {
         return 0;
@@ -722,6 +714,14 @@ static void sobol_fallback(ProteinSweep *sw, float *out, int is_fixed_cost,
         out[cost_dim] = fmaxf(-1.0f,
             fminf(1.0f, sw->cost_random_suggestion + noise01()));
     }
+}
+
+// V1 files have no launch schedule. Consume the Sobol prefix once.
+static void protein_sweep_restore_suggestions(ProteinSweep *sw, int suggested) {
+    int prefix = suggested < sw->num_random_samples ? suggested : sw->num_random_samples;
+    for (int i = sw->suggestion_idx; i < prefix; i++)
+        sobol_fallback(sw, sw->h_cands, sw->space->fixed_budget, 1.f);
+    sw->suggestion_idx = suggested;
 }
 
 // KD Tree near-duplicate filter
@@ -837,6 +837,7 @@ static int float_cmp(const void *a, const void *b) {
 
 static float pinball(float a, float b, const float *x,
         const float *y, int n, float q) {
+    if (b < 0) return FLT_MAX;
     float loss = 0.0f;
     for (int i = 0; i < n; i++) {
         float r = y[i] - (a + b * x[i]);
@@ -882,7 +883,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
     float qfrac = qidx - qlo;
     sw->log_c_max = sw->log_c_buf[qlo] * (1.0f - qfrac) + sw->log_c_buf[qhi] * qfrac;
 
-    int use_failures = (sw->succ_n < PROTEIN_MIN_OBS_NO_FAIL && sw->fail_n > 0);
+    int use_failures = (sw->trial_n < PROTEIN_MIN_OBS_NO_FAIL && sw->fail_n > 0);
     int combined_n = use_failures ? sw->fail_n + sw->succ_n : sw->succ_n;
     int ext_dim = dim + 2;
     int ci = 0;
@@ -1018,7 +1019,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
             n_valid++;
         }
     }
-    if (n_valid >= sw->cm_min_samples) {
+    if (sw->early_stop_quantile > 0 && n_valid >= sw->cm_min_samples) {
         float *x = sw->ext_buf;
         float *y = x + n_valid;
         int j = 0;
@@ -1029,22 +1030,22 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
                 j++;
             }
         }
-        float sx = 0, sy = 0, sxx = 0, sxy = 0;
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (int i = 0; i < n_valid; i++) {
             sx += x[i];
             sy += y[i];
-            sxx += x[i] * x[i];
-            sxy += x[i] * y[i];
+            sxx += (double)x[i] * x[i];
+            sxy += (double)x[i] * y[i];
         }
-        float det = n_valid * sxx - sx * sx;
+        double det = n_valid * sxx - sx * sx;
         float a_init = sy / fmaxf(n_valid, 1.0f), b_init = 0.0f;
-        if (fabsf(det) >= 1e-10f) {
-            b_init = (n_valid * sxy - sx * sy) / det;
+        if (det > 1e-10 * n_valid * n_valid) {
+            b_init = fmax(0., (n_valid * sxy - sx * sy) / det);
             a_init = (sy - b_init * sx) / n_valid;
         }
         float q = sw->early_stop_quantile;
-        float nm_x[3] = {a_init, a_init + 0.05f, a_init - 0.05f};
-        float nm_y[3] = {b_init, b_init - 0.05f, b_init + 0.05f};
+        float nm_x[3] = {a_init, a_init + 0.05f, a_init};
+        float nm_y[3] = {b_init, b_init, b_init + 0.05f};
         float nm_v[3];
         for (int i = 0; i < 3; i++) {
             nm_v[i] = pinball(nm_x[i], nm_y[i], x, y, n_valid, q);
@@ -1151,10 +1152,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
     }
 
     // Sample candidates
-    int n_total = n_centers * sw->suggestions_per_pareto;
-    if (n_total > sw->acq_cap) {
-        n_total = sw->acq_cap;
-    }
+    int n_total = min((long)n_centers * sw->suggestions_per_pareto, (long)sw->acq_cap);
     cudaMemcpyAsync(sw->d_centers, sw->centers_buf, n_centers * dim * sizeof(float),
         cudaMemcpyHostToDevice, sw->stream);
     protein_k_sample<<<(n_total + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, sw->stream>>>(
@@ -1182,56 +1180,33 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
         return info;
     }
 
-    // Success classifier
+    // Each class has total weight 1/2. Positive rows are trial endpoints.
     sw->clf_fitted = 0;
-    if (sw->use_success_prob && sw->succ_n > 9 && sw->fail_n > 9) {
-        int n_s = sw->succ_n, n_f = sw->fail_n, n_clf = n_s + n_f;
-        float *X = sw->ext_buf;
-        int *yy = sw->kept_buf;
-        memcpy(X, sw->succ_params, n_s * dim * sizeof(float));
-        memcpy(X + n_s * dim, sw->fail_params, n_f * dim * sizeof(float));
-        for (int i = 0; i < n_s; i++) {
-            yy[i] = 1;
-        }
-        for (int i = 0; i < n_f; i++) {
-            yy[n_s + i] = 0;
-        }
-        int n_pos = 0;
-        for (int i = 0; i < n_clf; i++) {
-            n_pos += yy[i];
-        }
-        int n_neg = n_clf - n_pos;
-        if (n_pos > 0 && n_neg > 0) {
-            float w_pos = n_clf / (2.0f * n_pos);
-            float w_neg = n_clf / (2.0f * n_neg);
-            memset(sw->clf_w, 0, dim * sizeof(float));
-            sw->clf_bias = 0.0f;
-            float grad[dim];
-            for (int iter = 0; iter < PROTEIN_CLF_ITERS; iter++) {
-                float lr = 0.1f / (1.0f + 0.01f * iter);
-                for (int d = 0; d < dim; d++) {
-                    grad[d] = 0.0f;
-                }
-                float grad_b = 0.0f;
-                for (int i = 0; i < n_clf; i++) {
-                    float z = sw->clf_bias;
-                    for (int d = 0; d < dim; d++) {
-                        z += X[i * dim + d] * sw->clf_w[d];
-                    }
-                    float sig = 1.0f / (1.0f + expf(-z));
-                    float err = (yy[i] ? w_pos : w_neg) * (sig - yy[i]) / n_clf;
-                    for (int d = 0; d < dim; d++) {
-                        grad[d] += err * X[i * dim + d];
-                    }
-                    grad_b += err;
-                }
-                for (int d = 0; d < dim; d++) {
-                    sw->clf_w[d] -= lr * (grad[d] + sw->clf_w[d]);
-                }
-                sw->clf_bias -= lr * grad_b;
+    if (sw->use_success_prob && sw->trial_n > 9 && sw->fail_n > 9) {
+        int total = sw->trial_n + sw->fail_n;
+        memset(sw->clf_w, 0, dim * sizeof(float));
+        sw->clf_bias = 0.0f;
+        float grad[dim];
+        for (int iter = 0; iter < PROTEIN_CLF_ITERS; iter++) {
+            float lr = 0.1f / (1.0f + 0.01f * iter);
+            memset(grad, 0, dim * sizeof(float));
+            float grad_b = 0;
+            for (int idx = 0; idx < total; ++idx) {
+                bool success = idx < sw->trial_n;
+                const float* row = success ? sw->trial_params + idx * dim
+                    : sw->fail_params + (idx - sw->trial_n) * dim;
+                float logit = sw->clf_bias;
+                for (int axis = 0; axis < dim; ++axis) logit += row[axis] * sw->clf_w[axis];
+                float prob = 1.f / (1.f + expf(-logit));
+                float err = .5f * (prob - success) / (success ? sw->trial_n : sw->fail_n);
+                for (int axis = 0; axis < dim; ++axis) grad[axis] += err * row[axis];
+                grad_b += err;
             }
-            sw->clf_fitted = 1;
+            for (int axis = 0; axis < dim; ++axis)
+                sw->clf_w[axis] -= lr * (grad[axis] + sw->clf_w[axis] / total);
+            sw->clf_bias -= lr * grad_b;
         }
+        sw->clf_fitted = 1;
     }
 
     // GP predict + score/argmax
@@ -1258,7 +1233,8 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
             for (int d = 0; d < dim; d++) {
                 z += sw->h_cands[i * dim + d] * sw->clf_w[d];
             }
-            s *= 1.0f / (1.0f + expf(-z));
+            float success = 1.0f / (1.0f + expf(-z));
+            s = s >= 0 ? s * success : s / fmaxf(success, PROTEIN_EPSILON);
         }
         if (s > best_s) {
             best_s = s;

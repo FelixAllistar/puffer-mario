@@ -157,7 +157,8 @@ __global__ void dense_stats(const float* x, double* mean, double* var,
         sum += cs;
         sq += cq;
     }
-    double n = STATES, m = sum / n, vb = fmax(sq / n - m * m, 0.0);
+    // Match the fused variance subtraction in rnd_obs_merge on Pascal.
+    double n = STATES, m = sum / n, vb = fmax(fma(-m, m, sq / n), 0.0);
     double c = epoch * n, tot = c + n, delta = shift + m - mean[d];
     mean[d] += delta * n / tot;
     var[d] = (var[d] * c + vb * n + delta * delta * c * n / tot) / tot;
@@ -495,21 +496,24 @@ static void ranks_test(Hypers* h, RolloutBuf* r) {
 
 // Drive the real trainer on two alternating slots with identical synthetic rollouts.
 // Keep copies of the eager state at every epoch, including both graph warmups.
-static void graph_test() {
+static void graph_test(const char* encoder) {
     enum { EPOCHS = 6, B = 16, T = 16 };
     float* weights[EPOCHS];
     float* heads[EPOCHS];
     float* filters[EPOCHS];
+    float* policies[EPOCHS];
     for (int mode = -1; mode <= 1; mode++) {
         Ini ini = {};
         puf_ini_load_env(&ini, PUFFER_ENV_NAME, 0, NULL);
         puf_ini_put(&ini, "base.cudagraphs", mode < 0 ? "-1" : mode ? "1" : "0");
         puf_ini_put(&ini, "base.async", "1");
-        puf_ini_put(&ini, "base.reset_every_horizon", "1");
+        puf_ini_put(&ini, "base.reset_every_horizon", "0");
         puf_ini_put(&ini, "vec.total_agents", "16");
         puf_ini_put(&ini, "vec.num_buffers", "1");
         puf_ini_put(&ini, "vec.num_threads", "1");
-        puf_ini_put(&ini, "policy.mario_encoder", "spatial_mlp");
+        puf_ini_put(&ini, "policy.mario_encoder", encoder);
+        puf_ini_put(&ini, "policy.hidden_size", "64");
+        puf_ini_put(&ini, "train.shuffle_agents", "1");
         puf_ini_put(&ini, "train.horizon", "16");
         puf_ini_put(&ini, "train.minibatch_size", "128");
         puf_ini_put(&ini, "train.replay_ratio", "1");
@@ -535,7 +539,19 @@ static void graph_test() {
             cudaMemsetAsync(src.values.data, 0, B * T * sizeof(precision_t), s);
             cudaMemsetAsync(src.logprobs.data, 0, B * T * sizeof(precision_t), s);
             cudaMemsetAsync(src.rewards.data, 0, B * T * sizeof(precision_t), s);
+            Prec carry = init_slot(src.initial_states, slot);
+            std::vector<precision_t> before(numel(carry.shape)), after(before.size());
+            for (int i = 0; i < before.size(); i++)
+                before[i] = from_float(((i / 64 + e) % 32) / 32.f);
+            check_cuda(cudaMemcpyAsync(carry.data, before.data(), before.size() * sizeof(precision_t),
+                cudaMemcpyHostToDevice, s));
             train_impl(p, &src);
+            check_cuda(cudaMemcpy(after.data(), p->train_state.data, after.size() * sizeof(precision_t),
+                cudaMemcpyDeviceToHost));
+            for (int i = 0; i < after.size(); ++i) {
+                int row = i / 64 % B;
+                assert(to_float(after[i]) == to_float(before[i + (p->h_perm[row] - row) * 64]));
+            }
             check_cuda(cudaGetLastError());
             assert((p->train_cudagraph[slot] != NULL) == (mode >= 0));
             assert(step_of(c->step) == (e + 1) * 4);
@@ -544,12 +560,17 @@ static void graph_test() {
             check_cuda(cudaMemcpy(errors, c->err_all, sizeof(errors), cudaMemcpyDeviceToHost));
             check_cuda(cudaMemcpy(filt, c->filt, sizeof(filt), cudaMemcpyDeviceToHost));
             for (int i = 0; i < B; i++) {
+                int agent = p->h_perm[i];
                 for (int t = 0; t < T; t++) {
-                    history[i] = fmaf(history[i], c->gamma, errors[i * T + t]);
+                    history[agent] = fmaf(history[agent], c->gamma, errors[i * T + t]);
                 }
-                assert(filt[i] == history[i] && filt[i] > 0);
+                assert(filt[agent] == history[agent] && filt[agent] > 0);
             }
+            Float policy = p->policies[0].master_weights;
+            long n = numel(policy.shape);
             if (mode < 0) {
+                policies[e] = rnd_alloc(n);
+                check_cuda(cudaMemcpy(policies[e], policy.data, n * sizeof(float), cudaMemcpyDeviceToDevice));
                 weights[e] = rnd_alloc(c->nparams);
                 heads[e] = rnd_alloc(c->trunk + 1);
                 filters[e] = rnd_alloc(B);
@@ -562,12 +583,13 @@ static void graph_test() {
             } else {
                 same(c->params, weights[e], c->nparams * sizeof(float));
                 same(c->filt, filters[e], B * sizeof(float));
-                compare("graph head", c->vh_params, heads[e], c->trunk + 1, 1e-6f, 1e-5f);
+                same(c->vh_params, heads[e], (c->trunk + 1) * sizeof(float));
+                same(policy.data, policies[e], n * sizeof(float));
             }
         }
         close_pufferl(p);
         puf_ini_free(&ini);
-        printf("PASS train_impl cudagraphs=%d both slots and counters\n", mode);
+        printf("PASS %s train_impl cudagraphs=%d both slots and counters\n", encoder, mode);
     }
 }
 
@@ -606,7 +628,8 @@ int main() {
     dense_test(&h, &r, 1);
     vh_test();
     ranks_test(&h, &r);
-    graph_test();
+    graph_test("spatial_mlp");
+    graph_test("spatial_mixer");
     check_cuda(cudaDeviceSynchronize());
     puts("PASS RND parity");
     return 0;

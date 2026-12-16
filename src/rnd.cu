@@ -200,17 +200,19 @@ __global__ void rnd_grad(const float* pout, const float* tout, float* dpout,
 }
 
 __global__ void rnd_filter(const float* err_all, float* filt, float* ret_all,
-    int rows, int T, float gamma) {
+    int rows, int T, float gamma, const int* perm = nullptr) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) {
         return;
     }
-    float f = filt[r];
+    // Only the persistent filter lives in environment order.
+    int agent = perm ? perm[r] : r;
+    float f = filt[agent];
     for (int t = 0; t < T; t++) {
         f = f * gamma + err_all[(long)r * T + t];
         ret_all[(long)r * T + t] = f;
     }
-    filt[r] = f;
+    filt[agent] = f;
 }
 
 __global__ void rnd_norm_local(const float* ret_all, long n, double* batch) {
@@ -721,7 +723,7 @@ static void rnd_train_chunk(Rnd* c, const precision_t* obs, const int* indices,
     rnd_mm_tn(s, c->X, c->dP1, G + c->oU1, n, D, H, 0.f);
 }
 
-static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, cudaStream_t s) {
+static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, cudaStream_t s, const int* perm = nullptr) {
     assert(r->observations.shape[0] == rows && rows == c->rows);
     assert(r->observations.shape[1] == c->T && r->observations.shape[2] == FPT_OBS);
     const precision_t* obs = r->observations.data;
@@ -778,7 +780,7 @@ static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, cudaStream_t s) {
     }
     if (c->normalize) {
         rnd_filter<<<rnd_grid(rows), BLOCK_SIZE, 0, s>>>(
-            c->err_all, c->filt, c->ret_all, rows, c->T, c->gamma);
+            c->err_all, c->filt, c->ret_all, rows, c->T, c->gamma, perm);
         rnd_norm_local<<<1, RND_RED, 0, s>>>(c->ret_all, n, c->batch);
         if (c->comm) {
             ncclResult_t result = ncclAllReduce(c->batch, c->batch, 3,
