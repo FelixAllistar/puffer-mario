@@ -32,6 +32,7 @@ struct Log {
     float frontier_episodes,frontier_successes,curriculum_promotions;
     float fpg_episodes,game_episodes,game_clears,game_wins,game_deaths,game_timeouts;
     float game_progress_pixels,game_checkpoints,game_checkpoint_reward;
+    float game_win_frames;
     float fpg_mastery,curriculum_demotions,game_flag_contacts,game_level_exits;
     float band_episodes[FPT_CURRICULUM_LEVELS],band_successes[FPT_CURRICULUM_LEVELS];
     float practice_episodes,practice_successes,practice_deaths,practice_timeouts,practice_promotions,practice_demotions;
@@ -1507,6 +1508,7 @@ __atomic_fetch_add(&fpt_host->teacher.warp_to[env->game.stage],(uint64_t)1,__ATO
             auto* l=&env->log;const auto* e=&env->episode;
             l->n++;l->game_episodes++;l->game_clears+=env->game.clears;l->game_deaths+=env->game.deaths;
             l->game_wins+=e->status==SMB_EPISODE_SUCCESS&&!game->terminate_on_clear;
+            if(e->status==SMB_EPISODE_SUCCESS&&!game->terminate_on_clear)l->game_win_frames+=e->frames;
             l->game_timeouts+=e->status==SMB_EPISODE_TIMEOUT;
             l->game_progress_pixels+=env->game.progress_pixels;l->game_checkpoints+=env->game.checkpoints;
             l->game_checkpoint_reward+=env->game.checkpoints*game->checkpoint_reward;
@@ -1674,6 +1676,11 @@ void puf_log(Log* l,Dict* out) {
     float game_pixels=l->game_episodes?l->game_progress_pixels/l->game_episodes:0;
     float curriculum_frames=l->fpg_episodes?l->curriculum_frames/l->fpg_episodes:0;
     dict_set(out,"game_progress_pixels",game_pixels);
+    float win_rate=l->game_episodes?l->game_wins/l->game_episodes:0;
+    float win_frames=l->game_wins?l->game_win_frames/l->game_wins:36000.0f;
+    float speed_bonus=win_rate*fmaxf(0.0f,1.0f-win_frames/36000.0f);
+    dict_set(out,"game_win_frames",l->game_wins?win_frames:0);
+    dict_set(out,"speedrun_score",game_pixels/25000.0f+win_rate+0.5f*speed_bonus);
     // Cheap training-progress objective. FPG credit requires current success
     // at the sampled difficulty; historical frontier alone earns no credit.
     // Keep game progress uncapped so clearing more areas can still improve it.
