@@ -1680,7 +1680,7 @@ void puf_log(Log* l,Dict* out) {
     float win_frames=l->game_wins?l->game_win_frames/l->game_wins:36000.0f;
     float speed_bonus=win_rate*fmaxf(0.0f,1.0f-win_frames/36000.0f);
     dict_set(out,"game_win_frames",l->game_wins?win_frames:0);
-    dict_set(out,"speedrun_score",game_pixels/25000.0f+win_rate+0.5f*speed_bonus);
+    if(l->game_episodes>0)dict_set(out,"speedrun_score",game_pixels/25000.0f+win_rate+0.5f*speed_bonus);
     // Cheap training-progress objective. FPG credit requires current success
     // at the sampled difficulty; historical frontier alone earns no credit.
     // Keep game progress uncapped so clearing more areas can still improve it.
